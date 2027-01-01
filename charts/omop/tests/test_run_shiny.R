@@ -198,64 +198,7 @@ assert_true(nrow(OhdsiReportGenerator::getIncidenceRates(ch_stage, schema = rds$
 ch_stage$closeConnection()
 unlink(sel_legacy$staged$local_sqlite, force = TRUE)
 
-# 5. Corrupt non-SQLite database file -> invalid_bundle
-d_corrupt <- mk_dir("corrupt")
-corrupt_f <- file.path(d_corrupt, "results.sqlite")
-writeLines("not a sqlite database at all", corrupt_f)
-jsonlite::write_json(list(
-  study_preset = "gibleed-strategus",
-  source_name = "Corrupt CDM",
-  small_cell_count = 5L,
-  sqlite_bytes = as.numeric(file.size(corrupt_f)),
-  sqlite_sha256 = tolower(digest::digest(corrupt_f, file = TRUE, algo = "sha256"))
-), file.path(d_corrupt, "manifest.json"), auto_unbox = TRUE)
-assert_true(identical(select_viewer_mode(d_corrupt, allow_custom_app = TRUE)$mode, "invalid_bundle"),
-            "corrupt SQLite file must return invalid_bundle")
-
-# 6. Wrong-column stub SQLite (right table names, missing columns) -> invalid_bundle
-d_stub <- mk_dir("stub_schema")
-stub_f <- file.path(d_stub, "results.sqlite")
-sconn <- DBI::dbConnect(RSQLite::SQLite(), stub_f)
-for (tbl in names(REQUIRED_STRATEGUS_SCHEMA)) {
-  DBI::dbExecute(sconn, sprintf('CREATE TABLE "%s" (id INTEGER);', tbl))
-  DBI::dbExecute(sconn, sprintf('INSERT INTO "%s" VALUES (1);', tbl))
-}
-DBI::dbDisconnect(sconn)
-jsonlite::write_json(list(
-  study_preset = "gibleed-strategus",
-  source_name = "Stub Schema CDM",
-  small_cell_count = 5L,
-  sqlite_bytes = as.numeric(file.size(stub_f))
-), file.path(d_stub, "manifest.json"), auto_unbox = TRUE)
-assert_true(identical(select_viewer_mode(d_stub, allow_custom_app = FALSE)$mode, "invalid_bundle"),
-            "SQLite with wrong columns must return invalid_bundle")
-
-# 7. Missing required table or empty required table -> invalid_bundle
-d_missing_tbl <- mk_dir("missing_tbl")
-miss_f <- copy_valid_sqlite(file.path(d_missing_tbl, "results.sqlite"), drop_table = "cm_result")
-jsonlite::write_json(list(
-  study_preset = "gibleed-strategus",
-  source_name = "Partial CDM",
-  small_cell_count = 5L,
-  sqlite_bytes = as.numeric(file.size(miss_f))
-), file.path(d_missing_tbl, "manifest.json"), auto_unbox = TRUE)
-assert_true(identical(select_viewer_mode(d_missing_tbl, allow_custom_app = FALSE)$mode, "invalid_bundle"),
-            "SQLite missing required table must return invalid_bundle")
-
-d_empty_tbl <- mk_dir("empty_tbl")
-empty_f <- copy_valid_sqlite(file.path(d_empty_tbl, "results.sqlite"), empty_table = "cm_diagnostics_summary")
-jsonlite::write_json(list(
-  study_preset = "gibleed-strategus",
-  source_name = "Empty Table CDM",
-  small_cell_count = 5L,
-  sqlite_bytes = as.numeric(file.size(empty_f))
-), file.path(d_empty_tbl, "manifest.json"), auto_unbox = TRUE)
-assert_true(!isTRUE(validate_strategus_sqlite(empty_f)$ok),
-            "shared validator (used by publisher) must reject empty cm_diagnostics_summary")
-assert_true(identical(select_viewer_mode(d_empty_tbl, allow_custom_app = FALSE)$mode, "invalid_bundle"),
-            "viewer must reject empty cm_diagnostics_summary")
-
-# 7b. Targeted missing-table and missing-column regressions for module queries
+# 5. Corrupt, incomplete, empty, or schema-drifted SQLite bundles -> invalid_bundle
 drop_col_sqlite <- function(dest, table_name, drop_col) {
   copy_valid_sqlite(dest)
   conn <- DBI::dbConnect(RSQLite::SQLite(), dest)
@@ -268,23 +211,70 @@ drop_col_sqlite <- function(dest, table_name, drop_col) {
   invisible(dest)
 }
 
-for (case in list(
-  list(name = "missing_ci_tar_def", fn = function(p) copy_valid_sqlite(p, drop_table = "ci_tar_def")),
-  list(name = "missing_person_days", fn = function(p) drop_col_sqlite(p, "ci_incidence_summary", "person_days")),
-  list(name = "missing_target_subjects", fn = function(p) drop_col_sqlite(p, "cm_result", "target_subjects"))
-)) {
+invalid_sqlite_cases <- list(
+  list(
+    name = "corrupt_non_sqlite",
+    allow_custom_app = TRUE,
+    include_sha = TRUE,
+    fn = function(p) { writeLines("not a sqlite database at all", p); p }
+  ),
+  list(
+    name = "stub_wrong_columns",
+    allow_custom_app = FALSE,
+    include_sha = FALSE,
+    fn = function(p) {
+      sconn <- DBI::dbConnect(RSQLite::SQLite(), p)
+      on.exit(DBI::dbDisconnect(sconn))
+      for (tbl in names(REQUIRED_STRATEGUS_SCHEMA)) {
+        DBI::dbExecute(sconn, sprintf('CREATE TABLE "%s" (id INTEGER);', tbl))
+        DBI::dbExecute(sconn, sprintf('INSERT INTO "%s" VALUES (1);', tbl))
+      }
+      p
+    }
+  ),
+  list(
+    name = "missing_ci_tar_def",
+    allow_custom_app = FALSE,
+    include_sha = FALSE,
+    fn = function(p) copy_valid_sqlite(p, drop_table = "ci_tar_def")
+  ),
+  list(
+    name = "empty_cm_diagnostics_summary",
+    allow_custom_app = FALSE,
+    include_sha = FALSE,
+    fn = function(p) copy_valid_sqlite(p, empty_table = "cm_diagnostics_summary")
+  ),
+  list(
+    name = "missing_person_days",
+    allow_custom_app = FALSE,
+    include_sha = FALSE,
+    fn = function(p) drop_col_sqlite(p, "ci_incidence_summary", "person_days")
+  ),
+  list(
+    name = "missing_target_subjects",
+    allow_custom_app = FALSE,
+    include_sha = FALSE,
+    fn = function(p) drop_col_sqlite(p, "cm_result", "target_subjects")
+  )
+)
+
+for (case in invalid_sqlite_cases) {
   dc <- mk_dir(case$name)
   sf <- case$fn(file.path(dc, "results.sqlite"))
-  jsonlite::write_json(list(
+  manifest <- list(
     study_preset = "gibleed-strategus",
-    source_name = "Broken Schema CDM",
+    source_name = paste("Invalid CDM:", case$name),
     small_cell_count = 5L,
     sqlite_bytes = as.numeric(file.size(sf))
-  ), file.path(dc, "manifest.json"), auto_unbox = TRUE)
-  assert_true(!isTRUE(validate_strategus_sqlite(sf)$ok),
-              sprintf("shared validator must reject %s", case$name))
-  assert_true(identical(select_viewer_mode(dc, allow_custom_app = FALSE)$mode, "invalid_bundle"),
-              sprintf("viewer must reject %s", case$name))
+  )
+  if (isTRUE(case$include_sha)) {
+    manifest$sqlite_sha256 <- tolower(digest::digest(sf, file = TRUE, algo = "sha256"))
+  }
+  jsonlite::write_json(manifest, file.path(dc, "manifest.json"), auto_unbox = TRUE)
+  assert_true(
+    identical(select_viewer_mode(dc, allow_custom_app = isTRUE(case$allow_custom_app))$mode, "invalid_bundle"),
+    sprintf("viewer must reject %s as invalid_bundle", case$name)
+  )
 }
 
 # 8. Versioned atomic publication + pruning preserves unrelated directories under releases/

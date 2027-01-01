@@ -247,11 +247,21 @@ def refusal_headers_for_scan(headers):
     return re.sub(r"^(?i:Content-Security-Policy): [^\n]*", lambda match: re.sub(r"\bform-action\b", "", match[0]), headers, flags=re.M)
 
 
-def normalized_refusal_headers(headers):
+# Response headers that a deployment middleware should never vary per request on 404s.
+NEVER_VARYING_REFUSAL_HEADERS = frozenset({
+    "cache-control", "content-disposition", "content-security-policy",
+    "content-type", "location", "set-cookie", "vary", "www-authenticate",
+    "x-content-type-options",
+})
+
+
+def normalized_refusal_headers(headers, varying=()):
     """Headers of a 404 normalized for comparison with the nonexistent-resource control.
 
-    Only one exact IMF-fixdate Date header and standard Connection keep-alive/close are exempted;
-    every other header (including any custom header or malformed Date) must match identically.
+    Only one exact IMF-fixdate Date header, standard Connection keep-alive/close, and any
+    non-sensitive header names empirically observed to vary per request across control 404s
+    are normalized; every other header (including any custom header or malformed Date) must
+    match identically.
     """
     found, saw_date = [], False
     for line in headers.splitlines():
@@ -264,23 +274,56 @@ def normalized_refusal_headers(headers):
             found.append(("date", ""))
         elif lower == "connection" and value.lower() in ("keep-alive", "close"):
             continue
+        elif sep and lower in varying:
+            found.append((lower, ""))
         else:
             found.append((lower, value) if sep else ("", line))
     return sorted(found)
 
 
+def control_refusal_of(first, second=None):
+    """Build a 404 control (text, normalized_headers, varying_names) from one or two nonexistent-export 404s.
+
+    When two 404 answers are given, any non-sensitive header name that appears with the same
+    multiplicity in both answers but with different values is recorded as varying per request,
+    so deployment middleware headers (e.g. X-Request-Id) do not break identical-body comparisons.
+    Returns None if two answers disagree on body or on non-varying headers.
+    """
+    if second is None:
+        return (first.text, normalized_refusal_headers(first.headers), frozenset())
+    if first.text != second.text:
+        return None
+    first_norm, second_norm = normalized_refusal_headers(first.headers), normalized_refusal_headers(second.headers)
+    by_name1, by_name2 = collections.defaultdict(list), collections.defaultdict(list)
+    for name, value in first_norm:
+        by_name1[name].append(value)
+    for name, value in second_norm:
+        by_name2[name].append(value)
+    varying = frozenset(
+        name for name, values in by_name1.items()
+        if name and name not in NEVER_VARYING_REFUSAL_HEADERS and len(values) == len(by_name2.get(name, ())) and values != by_name2[name]
+    )
+    norm1, norm2 = normalized_refusal_headers(first.headers, varying), normalized_refusal_headers(second.headers, varying)
+    return (first.text, norm1, varying) if norm1 == norm2 else None
+
+
 def is_plain_refusal(answer, export_id, control=None):
     """Whether a 404 refusal (body and headers) reveals nothing about the export. When `control` is given, body and normalized headers must match it."""
     text, headers = (answer.text, answer.headers) if isinstance(answer, Answer) else (answer, "")
-    if any(export_id in form or REFUSAL_WORDS.search(form) or REFUSAL_404_WORDS.search(form) for form in forms_of(text)):
+    if any(export_id in form for form in forms_of(text)):
         return False
     if any(export_id in form or REFUSAL_HEADER_WORDS.search(form) for form in forms_of(refusal_headers_for_scan(headers))):
         return False
     if control is not None:
-        control_text, control_headers = control if isinstance(control, tuple) else (control, None)
+        if isinstance(control, tuple):
+            control_text, control_headers, varying = control if len(control) == 3 else (control[0], control[1], ())
+        else:
+            control_text, control_headers, varying = control, None, ()
         if text != control_text:
             return False
-        return control_headers is None or normalized_refusal_headers(headers) == control_headers
+        return control_headers is None or normalized_refusal_headers(headers, varying) == control_headers
+    if any(REFUSAL_WORDS.search(form) or REFUSAL_404_WORDS.search(form) for form in forms_of(text)):
+        return False
     if "<!--" in text or "-->" in text:
         return False
     if not text.strip():
@@ -323,8 +366,8 @@ class People:
         self.began, self.sent, self.ended = None, collections.Counter(), False  # The requests with a login: when the first one began, and how many there were.
         # Unauthenticated requests of this run: start markers before the first login request, and those of check_page (HTTPS and plain HTTP).
         self.start_signs, self.unauth, self.unauth_http = [], collections.Counter(), collections.Counter()
-        # Genuine nonexistent-export 404 response body per role, used as control when checking hidden-export 404s.
-        self.not_found = {}
+        # Genuine nonexistent-export 404 response per role, used as control when checking hidden-export 404s.
+        self.not_found, self._control_request = {}, None
 
     def __getitem__(self, role):
         return self.visitors[role]
@@ -352,6 +395,8 @@ class People:
         self.sent[method, path, str(answer.status)] += 1
         if self.looking is not None:
             self.looking[path] = answer
+        if self._control_request == (role, path) and answer.status == 404 and role not in self.not_found:
+            self.not_found[role] = (answer.text, None, frozenset())
         for token in tokens_in(answer.text):
             self.report.secrets.add(token)
             self.tokens.setdefault(role, token)
@@ -413,6 +458,28 @@ class People:
             self.report.check(TOLD, False, [safe.Plain(each) for each in told], unsafe=True)
         return answer
 
+    def fetch_not_found_control(self, role):
+        """Fetch two 404 responses for nonexistent well-formed export IDs to establish a baseline for body and headers."""
+        probes = []
+        for _ in range(2):
+            path = f"/exports/{uuid.uuid4()}"
+            self._control_request = (role, path)
+            try:
+                probes.append(self[role].get(path))
+            finally:
+                self._control_request = None
+        control = control_refusal_of(*probes) if all(answer.status == 404 for answer in probes) else None
+        if control is not None:
+            self.not_found[role] = control
+        else:
+            self.not_found.pop(role, None)
+
+    def matches_control_404_body(self, role, text):
+        control = self.not_found.get(role)
+        if control is None:
+            return False
+        return text == (control[0] if isinstance(control, tuple) else control)
+
     def check_logins(self, report, airlock):
         """Whether these are the people that the tests need. Changes nothing."""
         said, settings = live_airlock.Said(report), airlock.page_settings()
@@ -443,9 +510,7 @@ class People:
             said.check(f"the {role} is the person that these tests need", is_right and (name in settings["reviewers"]) == (role != "requester"), safe.Plain(
                 "the requester is USER and no reviewer, the reviewer is OTHER, and the second reviewer is somebody else. Both are in airlock.reviewers"))  # fmt: skip
             if role in ("requester", "reviewer"):
-                control = self[role].get(f"/exports/not-an-export-{secrets.token_hex(4)}")
-                if control.status == 404:
-                    self.not_found[role] = (control.text, normalized_refusal_headers(control.headers))
+                self.fetch_not_found_control(role)
         return not said.wrong
 
     # Test 10.
@@ -567,7 +632,8 @@ class People:
         if answer.status in (403, 404):
             body_forms = forms_of(answer.text)
             header_forms = forms_of("\n".join((refusal_headers_for_scan(answer.headers), answer.location or "")))
-            if (any(REFUSAL_WORDS.search(form) or (answer.status == 404 and REFUSAL_404_WORDS.search(form)) for form in body_forms)
+            matches_control = answer.status == 404 and self.matches_control_404_body(role, answer.text)
+            if ((not matches_control and any(REFUSAL_WORDS.search(form) or (answer.status == 404 and REFUSAL_404_WORDS.search(form)) for form in body_forms))
                     or any(REFUSAL_HEADER_WORDS.search(form) for form in header_forms)):
                 found.add("the state of an export in a refusal")
         if view:

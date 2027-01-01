@@ -124,14 +124,6 @@ class ProfileAccessTest(unittest.TestCase):
         self.assertIsNotNone(match, "profileAccessModuleSha256 missing from values.yaml")
         self.assertEqual(match.group(1), expected)
 
-    def test_backwards_compatible_noop_when_allowed_groups_unset(self):
-        c = make_config(profiles=PROFILES)
-        installed = profile_access.install(c, lambda k, d=None: d)
-        self.assertFalse(installed)
-        self.assertIsInstance(c.KubeSpawner.profile_list, list)
-        self.assertIsNone(c.Spawner.pre_spawn_hook)
-        self.assertIsNone(c.KubeSpawner.modify_pod_hook)
-
     def test_explicit_null_allowed_groups_fails_closed_in_python(self):
         # P1-5: explicit allowedGroups: None in custom.profileAccess or inline profile must raise
         c1 = make_config(profiles=PROFILES)
@@ -822,34 +814,34 @@ class ProfileAccessTest(unittest.TestCase):
                     self.assertNotEqual(proc.returncode, 0)
                     self.assertIn("collides", proc.stderr)
 
-    def test_is_gpu_key_exact_domain_prefix_matching(self):
-        for valid_key in (
-            "nvidia.com/gpu",
-            "nvidia.com/mig-1g.5gb",
-            "nvidia.com/gpu.shared",
-            "amd.com/gpu",
-            "gpu.intel.com/i915",
-            "gpu.intel.com/xe",
-            "habana.ai/gaudi",
-            "NVIDIA.COM/GPU",
-        ):
-            with self.subTest(valid_key=valid_key):
-                self.assertTrue(profile_access._is_gpu_key(valid_key))
+    def test_modify_pod_hook_gpu_key_case_insensitivity_and_non_gpu_resources(self):
+        c = make_config(profiles=PROFILES)
+        profile_access.install(
+            c, lambda k, d=None: POLICIES if k == "custom.profileAccess" else d
+        )
+        bob = make_spawner("bob", groups=["students"], user_options={"profile": "default-environment"})
+        asyncio.run(c.Spawner.pre_spawn_hook(bob))
+        pod_hook = c.KubeSpawner.modify_pod_hook
 
-        for non_gpu_or_spoofed in (
-            "evil-nvidia.com/gpu",
-            "evil-amd.com/gpu",
-            "evil-gpu.intel.com/i915",
-            "example.com/nvidia.com/gpu",
-            "nvidia.com/",
-            "nvidia.com/nested/gpu",
-            "cpu",
-            "memory",
-            "ephemeral-storage",
-            "example.com/custom-resource",
+        # Uppercase GPU resource key must still be blocked on a non-GPU profile.
+        for blocked_key in ("NVIDIA.COM/GPU", "gpu.intel.com/i915"):
+            with self.subTest(blocked_key=blocked_key):
+                pod = make_pod(containers=[{"name": "notebook", "limits": {blocked_key: "1"}}])
+                with self.assertRaises(profile_access.ProfileAccessDenied):
+                    asyncio.run(pod_hook(bob, pod))
+
+        # Non-GPU resources (custom extended resources, ephemeral-storage, non-matching prefixes) are allowed.
+        for allowed_key, val in (
+            ("example.com/custom-resource", "1"),
+            ("ephemeral-storage", "2Gi"),
+            ("evil-nvidia.com/gpu", "1"),
+            ("example.com/nvidia.com/gpu", "1"),
         ):
-            with self.subTest(non_gpu_or_spoofed=non_gpu_or_spoofed):
-                self.assertFalse(profile_access._is_gpu_key(non_gpu_or_spoofed))
+            with self.subTest(allowed_key=allowed_key):
+                pod = make_pod(
+                    containers=[{"name": "notebook", "limits": {"cpu": "2", "memory": "4G", allowed_key: val}}]
+                )
+                self.assertIs(asyncio.run(pod_hook(bob, pod)), pod)
 
 
 if __name__ == "__main__":

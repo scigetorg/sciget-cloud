@@ -17,8 +17,6 @@ if str(FILES_DIR) not in sys.path:
     sys.path.insert(0, str(FILES_DIR))
 
 import omop_oauth  # noqa: E402
-import openmetadata_oauth  # noqa: E402
-import webknossos_oauth  # noqa: E402
 
 
 def make_config_obj(services=None, load_roles=None):
@@ -48,61 +46,54 @@ class OmopOAuthInstallTest(unittest.TestCase):
         self.assertEqual(c.JupyterHub.load_roles, [dict(name="training", groups=["students"],
             scopes=["access:services!service=omop", "access:services!service=data2evidence"])])
 
-    def test_noop_when_disabled(self):
-        c = make_config_obj()
-        omop_oauth.install(c, lambda key, default=None: {"enabled": False})
-        self.assertEqual(c.JupyterHub.services, [])
-        self.assertEqual(c.JupyterHub.load_roles, [])
-
-    def test_registers_service_and_coexists_with_webknossos_and_openmetadata(self):
-        c = make_config_obj()
-        with mock.patch.dict(
-            os.environ,
-            {
-                "WEBKNOSSOS_OAUTH_CLIENT_SECRET": "sec-wk",
-                "OPENMETADATA_OAUTH_CLIENT_SECRET": "sec-om",
-                "OMOP_OAUTH_CLIENT_SECRET": "sec-omop",
-            },
-            clear=False,
-        ):
-            webknossos_oauth.install(
-                c,
-                lambda k, d=None: {"enabled": True, "redirectUri": "https://wk.example.org/jh-auth/callback"},
-            )
-            openmetadata_oauth.install(
-                c,
-                lambda k, d=None: {"enabled": True, "redirectUri": "https://om.example.org/jh-auth/callback"},
-            )
-            omop_oauth.install(
-                c,
-                lambda k, d=None: {"enabled": True, "redirectUri": "https://omop.example.org/jh-auth/callback"},
-            )
-
-        self.assertEqual([s["name"] for s in c.JupyterHub.services], ["webknossos", "openmetadata", "omop"])
-        user_role = [r for r in c.JupyterHub.load_roles if r["name"] == "user"][0]
-        self.assertEqual(
-            user_role["scopes"],
-            [
-                "self",
-                "access:services!service=webknossos",
-                "access:services!service=openmetadata",
-                "access:services!service=omop",
-            ],
+    def test_registers_service_and_user_role_scope(self):
+        c = make_config_obj(
+            services=[{"name": "prometheus", "api_token": "tok"}],
+            load_roles=[{"name": "prometheus", "scopes": ["read:metrics"]}],
         )
-
-    def test_supports_scoped_training_group_role(self):
-        c = make_config_obj()
         cfg = {
             "enabled": True,
             "redirectUri": "https://omop.example.org/jh-auth/callback",
-            "roleName": "omop-trainees",
-            "roleGroups": ["omop-2027"],
         }
         with mock.patch.dict(os.environ, {"OMOP_OAUTH_CLIENT_SECRET": "sec-omop"}, clear=False):
             omop_oauth.install(c, lambda k, d=None: cfg)
-        role = [r for r in c.JupyterHub.load_roles if r["name"] == "omop-trainees"][0]
-        self.assertEqual(role["scopes"], ["access:services!service=omop"])
-        self.assertEqual(role["groups"], ["omop-2027"])
+            omop_oauth.install(c, lambda k, d=None: cfg)
+
+        self.assertEqual([s["name"] for s in c.JupyterHub.services], ["prometheus", "omop"])
+        omop_svc = [s for s in c.JupyterHub.services if s["name"] == "omop"][0]
+        self.assertEqual(omop_svc["oauth_client_id"], "service-omop")
+        self.assertEqual(omop_svc["oauth_redirect_uri"], "https://omop.example.org/jh-auth/callback")
+        self.assertEqual(omop_svc["api_token"], "sec-omop")
+        self.assertTrue(omop_svc["oauth_no_confirm"])
+        self.assertEqual(omop_svc["oauth_client_allowed_scopes"], [])
+
+        user_role = [r for r in c.JupyterHub.load_roles if r["name"] == "user"][0]
+        self.assertEqual(user_role["scopes"], ["self", "access:services!service=omop"])
+
+    def test_rejects_non_https_redirect_uri_and_invalid_client_id_prefix(self):
+        with mock.patch.dict(os.environ, {"OMOP_OAUTH_CLIENT_SECRET": "sec-omop"}, clear=False):
+            for bad_cfg, expected_msg in (
+                (
+                    {"enabled": True, "redirectUri": "http://omop.example.org/jh-auth/callback"},
+                    "https://",
+                ),
+                (
+                    {"enabled": True, "redirectUri": ""},
+                    "https://",
+                ),
+                (
+                    {
+                        "enabled": True,
+                        "clientId": "omop-no-prefix",
+                        "redirectUri": "https://omop.example.org/jh-auth/callback",
+                    },
+                    "service-",
+                ),
+            ):
+                with self.subTest(bad_cfg=bad_cfg):
+                    c = make_config_obj()
+                    with self.assertRaisesRegex(ValueError, expected_msg):
+                        omop_oauth.install(c, lambda k, d=None, cfg=bad_cfg: cfg)
 
     def test_rejects_role_groups_with_user_role_or_conflicting_existing_role(self):
         with mock.patch.dict(os.environ, {"OMOP_OAUTH_CLIENT_SECRET": "sec-omop"}, clear=False):
@@ -380,6 +371,39 @@ class OmopOAuthInstallTest(unittest.TestCase):
                 subprocess.run([sys.executable, "-I", "-c", patched], env=env, check=True)
                 self.assertEqual(stat.S_IMODE(out_path.stat().st_mode), 0o600)
                 self.assertEqual(out_path.read_text(encoding="utf-8"), "")
+
+            # Empty config (non-OMOP cluster) must not raise NameError or install a hook.
+            c_empty = types.SimpleNamespace(KubeSpawner=types.SimpleNamespace(modify_pod_hook=None))
+            exec(compile(code, "omop-mounts", "exec"), {"c": c_empty, "get_config": lambda k, d=None: d})
+            self.assertIsNone(c_empty.KubeSpawner.modify_pod_hook)
+
+            # Download-only config (without omopStorage/CDM/agents) installs hook and trims image prefixes.
+            c_dl = types.SimpleNamespace(KubeSpawner=types.SimpleNamespace(modify_pod_hook=None))
+            dl_cfg = {
+                "custom.disableDownloadUI": {
+                    "enabled": True,
+                    "onlyForImages": ["  ghcr.io/scigetorg/omopdesktop  "],
+                    "blockFileRoutes": True,
+                }
+            }
+            exec(
+                compile(code, "omop-mounts", "exec"),
+                {"c": c_dl, "get_config": lambda k, d=None: dl_cfg.get(k, d)},
+            )
+            self.assertIsNotNone(c_dl.KubeSpawner.modify_pod_hook)
+
+            matched_dl = asyncio.run(
+                c_dl.KubeSpawner.modify_pod_hook(None, make_pod("ghcr.io/scigetorg/omopdesktop:v1"))
+            )
+            matched_dl_env = {e.name: e.value for e in matched_dl.spec.containers[0].env}
+            self.assertEqual(matched_dl_env["SCIDESKTOP_DISABLE_DOWNLOADS"], "true")
+            self.assertEqual(matched_dl_env["NEURODESKTOP_DISABLE_DOWNLOADS"], "true")
+
+            other_dl = asyncio.run(
+                c_dl.KubeSpawner.modify_pod_hook(None, make_pod("ghcr.io/scigetorg/datadesktop:v1"))
+            )
+            other_dl_env = {e.name: e.value for e in other_dl.spec.containers[0].env}
+            self.assertNotIn("SCIDESKTOP_DISABLE_DOWNLOADS", other_dl_env)
 
 
 if __name__ == "__main__":

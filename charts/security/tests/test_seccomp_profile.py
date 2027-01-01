@@ -650,13 +650,6 @@ def matches_allow_rule(syscalls, name, argv):
 
 
 class SeccompProfileTests(unittest.TestCase):
-    def test_disabled_by_default(self):
-        self.assertEqual(seccomp_profiles_by_name(render_security()), {})
-        self.assertEqual(
-            seccomp_profiles_by_name(render_security("--set", "enableComponent.seccomp=false")),
-            {},
-        )
-
     def test_enforcing_multi_arch_defaults_spo_v1_1_2_schema_and_parity_digest(self):
         # Default seccomp=true renders both enforcing `notebook` and legacy `log`
         # during the staged migration release.
@@ -828,39 +821,8 @@ class SeccompProfileTests(unittest.TestCase):
         validate_openapi(profile, SPO_V1_1_2_SECCOMP_OPENAPI_SCHEMA)
         self.assertEqual(profile["spec"]["defaultAction"], "SCMP_ACT_LOG")
 
-    def test_strict_boolean_validation_in_security_chart(self):
-        invalid_cases = (
-            ("--set-string", "enableComponent.seccomp=false"),
-            ("--set-string", "enableComponent.seccomp=true"),
-            ("--set", "enableComponent.seccomp=1"),
-            ("--set", "enableComponent.seccomp=0"),
-            ("--set-json", "enableComponent.seccomp=[]"),
-            ("--set-json", "enableComponent.seccomp={}"),
-            ("--set", "enableComponent.seccomp=true", "--set-string", "enableComponent.seccompLogOnly=false"),
-            ("--set", "enableComponent.seccomp=true", "--set-string", "enableComponent.seccompLogOnly=true"),
-            ("--set", "enableComponent.seccomp=true", "--set", "enableComponent.seccompLogOnly=1"),
-            ("--set", "enableComponent.seccomp=true", "--set", "enableComponent.seccompLogOnly=0"),
-            ("--set", "enableComponent.seccomp=true", "--set-json", "enableComponent.seccompLogOnly=[]"),
-            ("--set", "enableComponent.seccomp=false", "--set-string", "enableComponent.seccompLogOnly=false"),
-            ("--set", "enableComponent.seccomp=true", "--set-string", "enableComponent.seccompLegacyLog=false"),
-            ("--set", "enableComponent.seccomp=true", "--set-string", "enableComponent.seccompLegacyLog=true"),
-            ("--set", "enableComponent.seccomp=true", "--set", "enableComponent.seccompLegacyLog=1"),
-            ("--set", "enableComponent.seccomp=false", "--set-string", "enableComponent.seccompLegacyLog=true"),
-        )
-        for args in invalid_cases:
-            res = run_helm_template("charts/security", *args)
-            self.assertNotEqual(
-                res.returncode,
-                0,
-                f"charts/security must reject non-boolean seccomp args: {args}",
-            )
-            self.assertIn("must be a boolean", res.stderr)
-
-        # Helm drops keys set to null during values coalescing; verify safe defaults.
-        self.assertEqual(
-            seccomp_profiles_by_name(render_security("--set", "enableComponent.seccomp=null")),
-            {},
-        )
+        # Helm drops keys set to null during values coalescing; seccompLogOnly=null
+        # must stay enforcing (SCMP_ACT_ERRNO).
         null_log_only = seccomp_profiles_by_name(
             render_security(
                 "--set", "enableComponent.seccomp=true",

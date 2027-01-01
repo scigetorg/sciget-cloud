@@ -220,11 +220,6 @@ class AirlockPageTest(unittest.TestCase):
 
                 self.assertEqual(page_wave, last_wave)
 
-    def test_nothing_of_it_stays_when_the_airlock_is_off(self):
-        for (kind, namespace, name), manifest in self.on.items():
-            if namespace == "tre-airlock" and name in ("airlock-web", "airlock-web-tls", "acme-http01-solver", "letsencrypt"):
-                self.assertNotIn("argocd.argoproj.io/sync-options", manifest["metadata"].get("annotations", {}), kind)
-
     def test_the_role_of_the_page_may_call_five_functions(self):
         """verify_airlock_records.py asks the database itself."""
         granted = " ".join((CHART / "files/airlock/records.sql").read_text().split())

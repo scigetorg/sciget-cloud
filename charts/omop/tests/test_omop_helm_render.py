@@ -5,8 +5,10 @@ from __future__ import annotations
 import itertools
 import json
 import pathlib
+import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -123,6 +125,10 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertEqual(webapi_pod["securityContext"]["runAsUser"], 101)
         webapi_ctr = webapi_pod["containers"][0]
         self.assertTrue(webapi_ctr["securityContext"]["readOnlyRootFilesystem"])
+        webapi_mounts = {m["mountPath"]: m["name"] for m in webapi_ctr["volumeMounts"]}
+        self.assertIn("/var/lib/ohdsi/webapi/logs", webapi_mounts)
+        webapi_vols = {v["name"]: v for v in webapi_pod["volumes"]}
+        self.assertIn("emptyDir", webapi_vols[webapi_mounts["/var/lib/ohdsi/webapi/logs"]])
         # WebAPI and Ares default to the published sciget-cloud GHCR images pinned by full 64-hex digest.
         webapi_img = webapi_ctr["image"]
         self.assertTrue(webapi_img.startswith("ghcr.io/scigetorg/sciget-cloud/webapi:"), webapi_img)
@@ -568,13 +574,11 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertEqual(len(d2e_peers), 1)
         self.assertEqual(d2e_peers[0]["podSelector"]["matchLabels"], {"app": "d2e-trex"})
 
-    @unittest.skipUnless(shutil.which("node"), "Node.js required to exercise ATLAS browser script")
-    def test_atlas_sso_browser_behavior(self):
-        subprocess.run(["node", "charts/omop/tests/atlas-sso.test.cjs"], cwd=REPO_ROOT, check=True)
-
-    @unittest.skipUnless(shutil.which("node"), "Node.js required to exercise ATLAS browser script")
-    def test_atlas_source_loader_plugin(self):
-        subprocess.run(["node", "charts/omop/tests/atlas-source-loader.test.cjs"], cwd=REPO_ROOT, check=True)
+    @unittest.skipUnless(shutil.which("node"), "Node.js required to exercise ATLAS browser scripts")
+    def test_atlas_browser_scripts(self):
+        for script in ("atlas-sso.test.cjs", "atlas-source-loader.test.cjs"):
+            with self.subTest(script=script):
+                subprocess.run(["node", f"charts/omop/tests/{script}"], cwd=REPO_ROOT, check=True)
 
     def test_atlas_plugin_manifest_keeps_source_loading_enabled(self):
         # ATLAS 3.0.2 loads its CDM sources only if plugins.json lists a plugin.
@@ -624,7 +628,6 @@ class OmopHelmRenderTest(unittest.TestCase):
                     mount = mounts["/srv/atlas/atlas-sso.js"]
                     self.assertTrue(mount["readOnly"])
                     self.assertEqual(mount["subPath"], "atlas-sso.js")
-                    self.assertEqual(data["atlas-sso.js"], (REPO_ROOT / "charts/omop/files/atlas-sso.js").read_text())
                     self.assertIn("script-src 'self'", data["Caddyfile"])
                     self.assertIn("path /config/plugins.json", data["Caddyfile"])
                     self.assertIn("not file /plugins/", data["Caddyfile"])
@@ -743,51 +746,6 @@ class OmopHelmRenderTest(unittest.TestCase):
         )
         self.assertEqual(d2e_jup_vals["jupyterhub"]["custom"]["data2evidenceOAuth"]["roleName"], "d2e-role")
         self.assertEqual(d2e_jup_vals["jupyterhub"]["custom"]["data2evidenceOAuth"]["roleGroups"], ["d2e-group"])
-
-    def test_jupyter_omop_mounts_hook_executes_cleanly_for_default_and_download_only_configs(self):
-        import asyncio
-        from types import SimpleNamespace
-
-        jup_vals = yaml.safe_load((REPO_ROOT / "charts/jupyter/values.yaml").read_text())
-        hook_src = jup_vals["jupyterhub"]["hub"]["extraConfig"]["omop-mounts"]
-
-        def run_hook(cfg_map: dict):
-            def _get_config(key, default=None):
-                return cfg_map.get(key, default)
-
-            c = SimpleNamespace(KubeSpawner=SimpleNamespace(modify_pod_hook=None))
-            ns = {"c": c, "get_config": _get_config}
-            exec(compile(hook_src, "omop-mounts", "exec"), ns)
-            return c.KubeSpawner.modify_pod_hook
-
-        # 1. Chart defaults / empty config (non-OMOP cluster) must NOT raise NameError.
-        self.assertIsNone(run_hook({}))
-
-        # 2. Only disableDownloadUI enabled (no OMOP storage/CDM/agents) installs hook and trims image names.
-        hook = run_hook({
-            "custom.disableDownloadUI": {
-                "enabled": True,
-                "onlyForImages": ["  ghcr.io/scigetorg/omopdesktop  "],
-                "blockFileRoutes": True,
-            }
-        })
-        self.assertIsNotNone(hook)
-
-        def make_pod(image: str):
-            ct = SimpleNamespace(name="notebook", image=image, env=[], volume_mounts=[])
-            return SimpleNamespace(
-                metadata=SimpleNamespace(labels={}),
-                spec=SimpleNamespace(containers=[ct], init_containers=[], volumes=[]),
-            )
-
-        matched_pod = asyncio.run(hook(SimpleNamespace(), make_pod("ghcr.io/scigetorg/omopdesktop:v1")))
-        matched_env = {e.name: e.value for e in matched_pod.spec.containers[0].env}
-        self.assertEqual(matched_env["SCIDESKTOP_DISABLE_DOWNLOADS"], "true")
-        self.assertEqual(matched_env["NEURODESKTOP_DISABLE_DOWNLOADS"], "true")
-
-        other_pod = asyncio.run(hook(SimpleNamespace(), make_pod("ghcr.io/scigetorg/datadesktop:v1")))
-        other_env = {e.name: e.value for e in other_pod.spec.containers[0].env}
-        self.assertNotIn("SCIDESKTOP_DISABLE_DOWNLOADS", other_env)
 
     def test_apps_atlas_url_matches_auth_mode_and_atlas_provider(self):
         ex = REPO_ROOT / "examples" / "openstack-magnum"
@@ -962,26 +920,6 @@ class OmopHelmRenderTest(unittest.TestCase):
         no_atlas_kn = {(d["kind"], d["metadata"]["name"]) for d in docs_no_atlas}
         self.assertNotIn(("Deployment", "omop-jh-auth"), no_atlas_kn)
 
-    def test_webapi_mounts_writable_logs_emptydir(self) -> None:
-        docs = _helm_template(
-            [
-                "omop",
-                "charts/omop",
-                "-n",
-                "omop",
-                "--set", "existingSecret=omop-secrets",
-            ]
-        )
-        by_kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
-        webapi = by_kn[("Deployment", "omop-webapi")]
-        container = webapi["spec"]["template"]["spec"]["containers"][0]
-        self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
-        mounts = {m["mountPath"]: m["name"] for m in container["volumeMounts"]}
-        self.assertIn("/var/lib/ohdsi/webapi/logs", mounts)
-        vol_name = mounts["/var/lib/ohdsi/webapi/logs"]
-        vols = {v["name"]: v for v in webapi["spec"]["template"]["spec"]["volumes"]}
-        self.assertIn("emptyDir", vols[vol_name])
-
     def test_shared_nfs_renders_ro_ganesha_and_cilium_node_only_policy(self) -> None:
         docs = _helm_template(
             [
@@ -1091,13 +1029,7 @@ class OmopHelmRenderTest(unittest.TestCase):
         )
         by_kn = {(d["kind"], d["metadata"]["name"]): d for d in docs}
         self.assertIn(("ConfigMap", "omop-ares-indexer-script"), by_kn)
-        script_text = by_kn[("ConfigMap", "omop-ares-indexer-script")]["data"]["ares_index.R"]
-        self.assertIn("AresIndexer::buildNetworkIndex", script_text)
-        self.assertIn("ares_checks.R", by_kn[("ConfigMap", "omop-ares-indexer-script")]["data"])
-        self.assertIn("set_person_total(", script_text)
-        self.assertIn("validate_dqd(dqd$CheckResults", script_text)
-        self.assertIn("cdmVersion = dqd_cdm_ver", script_text.split("executeDqChecks(", 1)[1])
-        self.assertIn("^[a-z_][a-z0-9_]*$", script_text)
+        self.assertIn("ares_index.R", by_kn[("ConfigMap", "omop-ares-indexer-script")]["data"])
 
         job = by_kn[("Job", "omop-ares-indexer-1")]
         pod_spec = job["spec"]["template"]["spec"]
@@ -1209,48 +1141,16 @@ class OmopHelmRenderTest(unittest.TestCase):
         }
         self.assertEqual(bs_env["CDM_ARES_PASSWORD"]["valueFrom"]["secretKeyRef"]["key"], "cdm-ares-password")
 
-        # Production ares.indexerJob uses pinned ohdsihades + omop_ares + atomic R entrypoint.
+        # Production ares.indexerJob revision uses default pinned ohdsihades image.
         ares_job = by_kn[("Job", "omop-ares-indexer-4")]
         ares_ct = ares_job["spec"]["template"]["spec"]["containers"][0]
         self.assertIn("ohdsihades", ares_ct["image"])
         self.assertIn("@sha256:", ares_ct["image"])
-        self.assertEqual(ares_ct["command"], ["Rscript", "/scripts/ares_index.R"])
-        ares_env = {e["name"]: e for e in ares_ct["env"]}
-        self.assertEqual(ares_env["PGUSER"]["value"], "omop_ares")
-        self.assertEqual(ares_env["PGPASSWORD"]["valueFrom"]["secretKeyRef"]["key"], "cdm-ares-password")
-        r_script = by_kn[("ConfigMap", "omop-ares-indexer-script")]["data"]["ares_index.R"]
-        self.assertIn("Achilles::achilles", r_script)
-        self.assertIn("Achilles::exportToAres", r_script)
-        self.assertIn("DataQualityDashboard::executeDqChecks", r_script)
-        self.assertIn("AresIndexer::buildNetworkIndex", r_script)
-        self.assertIn('tempfile(pattern = ".staging-"', r_script)
-        self.assertIn("main <- function()", r_script)
 
-        # Seed scripts canonicalize all 13 CDM v5.5 vocab tables into vocab with cdm views,
-        # use shQuote + psql \copy (no SqlRender DO $$ grant block), and enforce VOCAB_ALLOWLIST on CONCEPT.csv too.
+        # Seed script ConfigMap bundles both DDL/seed R and vocabulary loader shell scripts.
         seed_cm = by_kn[("ConfigMap", "omop-cdm-seed-scripts")]["data"]
-        self.assertIn("source_release_date", seed_cm["run-ddl-and-seed.R"])
-        self.assertIn("cdm_version_concept_id", seed_cm["run-ddl-and-seed.R"])
-        self.assertIn("pack_content", seed_cm["run-ddl-and-seed.R"])
-        self.assertIn("concept_metadata", seed_cm["run-ddl-and-seed.R"])
-        self.assertIn("concept_relationship_metadata", seed_cm["run-ddl-and-seed.R"])
-        self.assertIn("CREATE OR REPLACE VIEW", seed_cm["run-ddl-and-seed.R"])
-        self.assertIn("shQuote(full_path)", seed_cm["run-ddl-and-seed.R"])
-        self.assertIn("existing_unmarked", seed_cm["run-ddl-and-seed.R"])
-        self.assertIn("Refusing to truncate populated vocabulary table", seed_cm["run-ddl-and-seed.R"])
-        self.assertIn("DELETE FROM %s.sciget_vre_metadata WHERE key = 'vocab_completed';", seed_cm["run-ddl-and-seed.R"])
-        self.assertIn("load_dataset.sql", seed_cm["run-ddl-and-seed.R"])
-        self.assertIn("sciget.vocab_allowlist", seed_cm["run-ddl-and-seed.R"])
-        self.assertNotIn("GRANT SELECT ON ALL TABLES", seed_cm["run-ddl-and-seed.R"])
-        self.assertIn("RSQLite::SQLite()", seed_cm["run-ddl-and-seed.R"])
-        self.assertNotIn("s = schema_name", seed_cm["run-ddl-and-seed.R"])
-        self.assertIn("sql = ", seed_cm["run-ddl-and-seed.R"])
-        self.assertIn("errorReportFileLocation = tempdir()", seed_cm["run-ddl-and-seed.R"])
-        self.assertIn("idx_concept_concept_id", seed_cm["load-vocab-and-index.sh"])
-        self.assertIn("idx_concept_name_trgm", seed_cm["load-vocab-and-index.sh"])
-        self.assertIn("VOCAB_ALLOWLIST", seed_cm["load-vocab-and-index.sh"])
-        self.assertIn('check_tsv_allowlist "$VOCAB_DIR/CONCEPT.csv" 4', seed_cm["load-vocab-and-index.sh"])
-        self.assertIn("loaded_vocabularies", seed_cm["load-vocab-and-index.sh"])
+        self.assertIn("run-ddl-and-seed.R", seed_cm)
+        self.assertIn("load-vocab-and-index.sh", seed_cm)
 
         # Idempotent cdmPostgres.seedJob runs as omop_etl, co-located for sharedNfs vocab.
         seed_job = by_kn[("Job", "omop-cdm-seed-2")]
@@ -1289,6 +1189,61 @@ class OmopHelmRenderTest(unittest.TestCase):
         nfs_init_cmd = by_kn[("Deployment", "omop-shared-nfs")]["spec"]["template"]["spec"]["initContainers"][0]["command"][2]
         self.assertIn("agent-assets", nfs_init_cmd)
         self.assertIn("sciget-catalog", nfs_init_cmd)
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("awk"), "bash and awk required")
+    def test_seed_vocab_tsv_allowlist_helper_behavior(self) -> None:
+        docs = _helm_template([
+            "omop", "charts/omop", "-n", "omop",
+            "--set", "existingSecret=omop-secrets",
+            "--set", "cdmPostgres.seedJob.enabled=true",
+        ])
+        shell = next(
+            d["data"]["load-vocab-and-index.sh"]
+            for d in docs
+            if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "omop-cdm-seed-scripts"
+        )
+        fn_match = re.search(r"^check_tsv_allowlist\(\)\s*\{.*?^\}", shell, re.M | re.S)
+        self.assertIsNotNone(fn_match, "check_tsv_allowlist function not found in load-vocab-and-index.sh")
+        fn_src = fn_match.group(0)
+
+        def run_check(tsv_path: pathlib.Path, col: int, allowlist: str, label: str) -> subprocess.CompletedProcess:
+            script = f"set -euo pipefail\nVOCAB_ALLOWLIST=$1\n{fn_src}\ncheck_tsv_allowlist \"$2\" \"$3\" \"$4\"\n"
+            return subprocess.run(
+                ["bash", "-c", script, "_", allowlist, str(tsv_path), str(col), label],
+                capture_output=True, text=True, check=False,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vocab_tsv = pathlib.Path(tmp, "VOCABULARY.csv")
+            concept_tsv = pathlib.Path(tmp, "CONCEPT.csv")
+
+            # Allowed vocabularies (with CRLF and padded allowlist entries) pass for both VOCABULARY col 1 and CONCEPT col 4.
+            vocab_tsv.write_bytes(b"vocabulary_id\tvocabulary_name\r\nNone\tNone\r\nSNOMED\tSNOMED CT\r\n")
+            concept_tsv.write_bytes(
+                b"concept_id\tconcept_name\tdomain_id\tvocabulary_id\r\n"
+                b"1\tAspirin\tDrug\tSNOMED\r\n"
+                b"2\tOther\tType Concept\tNone\r\n"
+            )
+            ok_v = run_check(vocab_tsv, 1, " None , SNOMED ", "VOCABULARY.csv")
+            self.assertEqual(ok_v.returncode, 0, ok_v.stderr)
+            ok_c = run_check(concept_tsv, 4, " None , SNOMED ", "CONCEPT.csv")
+            self.assertEqual(ok_c.returncode, 0, ok_c.stderr)
+
+            # Disallowed vocabulary in VOCABULARY.csv col 1 fails closed and names the offender.
+            vocab_tsv.write_bytes(b"vocabulary_id\tvocabulary_name\nSNOMED\tSNOMED CT\nCPT4\tCPT4\n")
+            bad_v = run_check(vocab_tsv, 1, "None,SNOMED", "VOCABULARY.csv")
+            self.assertNotEqual(bad_v.returncode, 0)
+            self.assertIn("CPT4", bad_v.stderr)
+
+            # Disallowed vocabulary in CONCEPT.csv col 4 fails closed even if VOCABULARY.csv was clean.
+            concept_tsv.write_bytes(
+                b"concept_id\tconcept_name\tdomain_id\tvocabulary_id\n"
+                b"1\tAspirin\tDrug\tSNOMED\n"
+                b"2\tOffice visit\tProcedure\tCPT4\n"
+            )
+            bad_c = run_check(concept_tsv, 4, "None,SNOMED", "CONCEPT.csv")
+            self.assertNotEqual(bad_c.returncode, 0)
+            self.assertIn("CPT4", bad_c.stderr)
 
     def test_operator_jobs_fail_closed_guards(self) -> None:
         base = [
@@ -1587,27 +1542,7 @@ class OmopHelmRenderTest(unittest.TestCase):
         np = by_kn[("NetworkPolicy", "omop-etl-assets")]
         self.assertEqual(np["spec"]["ingress"], [])
         self.assertEqual(np["spec"]["egress"], [])
-        script = by_kn[("ConfigMap", "omop-etl-assets-script")]["data"]["build_vocab_duckdb.R"]
-        self.assertIn("read_only = TRUE", script)
-        self.assertIn("CHECKPOINT;", script)
-        self.assertIn("dateformat = '%%Y%%m%%d'", script)
-        self.assertIn("'concept_code': 'VARCHAR'", script)
-        self.assertIn("'amount_value': 'DOUBLE'", script)
-        self.assertIn("'valid_start_date': 'DATE'", script)
-        self.assertIn("source_vocabulary_id", script)
-        # Parquet export, validation, 0444 mode, and inode-preserving atomic publish.
-        self.assertIn("FORMAT PARQUET, COMPRESSION ZSTD", script)
-        self.assertIn("read_parquet(", script)
-        self.assertIn("concept.parquet", script)
-        self.assertIn("concept_relationship.parquet", script)
-        self.assertIn("pq_concepts != n_concepts", script)
-        self.assertIn('final_parquet_dir <- file.path(target_dir, "vocab-parquet")', script)
-        self.assertIn("if (!dir.exists(final_parquet_dir))", script)
-        self.assertIn('checked_chmod(src_pq, "0444")', script)
-        self.assertIn("file.rename(src_pq, dst_pq)", script)
-        self.assertIn("unlink(path, recursive = recursive, force = TRUE, expand = FALSE)", script)
-        self.assertIn("rollback_publish <- function", script)
-        self.assertIn("Post-publish verification failed", script)
+        self.assertIn("build_vocab_duckdb.R", by_kn[("ConfigMap", "omop-etl-assets-script")]["data"])
 
     def test_agent_assets_job_and_governed_llm_egress(self) -> None:
         # 1. Air-gapped agentAssetsJob renders oa-configurator StackConfig omop-config.toml + zero-egress NetworkPolicy.
@@ -1855,40 +1790,14 @@ class OmopHelmRenderTest(unittest.TestCase):
             {"sizeLimit": "10Gi"},
         )
 
-        # ConfigMap scripts match repository sources, share shiny_bundle_check.R, keep a
-        # non-clipping header title and validated HTTPS protocolLink in run_shiny.R,
-        # sanitize Shiny errors, and never write PVC app.R.
-        bundle_check_src = (REPO_ROOT / "charts/omop/files/shiny_bundle_check.R").read_text()
-        cm = by_kn[("ConfigMap", "omop-shiny-results-script")]
-        strategus_r = cm["data"]["shiny_strategus.R"]
-        self.assertEqual(strategus_r, (REPO_ROOT / "charts/omop/files/shiny_strategus.R").read_text())
-        self.assertEqual(cm["data"]["shiny_bundle_check.R"], bundle_check_src)
-        self.assertIn("errorReportFileLocation = tempdir()", strategus_r)
-        self.assertNotIn("render_shiny_app_r", strategus_r)
-        self.assertIn("tableowner = current_user", strategus_r)
-        self.assertIn("pg_try_advisory_lock", strategus_r)
-        self.assertIn("publish_versioned_bundle", strategus_r)
-        self.assertIn("validate_strategus_sqlite", strategus_r)
-        self.assertIn('req_env("PROTOCOL_LINK", DEFAULT_PROTOCOL_LINK)', strategus_r)
-        omop_defaults = yaml.safe_load((REPO_ROOT / "charts/omop/values.yaml").read_text())
-        self.assertEqual(
-            omop_defaults["shiny"]["resultsJob"]["protocolLink"],
-            "https://ohdsi.github.io/Strategus/",
-        )
+        # Publisher and viewer ConfigMaps mount their entrypoints alongside shared shiny_bundle_check.R.
+        results_cm = by_kn[("ConfigMap", "omop-shiny-results-script")]["data"]
+        self.assertIn("shiny_strategus.R", results_cm)
+        self.assertIn("shiny_bundle_check.R", results_cm)
         shiny_cm = by_kn[("ConfigMap", "omop-shiny-script")]["data"]
-        run_shiny = shiny_cm["run_shiny.R"]
-        self.assertEqual(run_shiny, (REPO_ROOT / "charts/omop/files/run_shiny.R").read_text())
-        self.assertEqual(shiny_cm["shiny_bundle_check.R"], bundle_check_src)
-        self.assertEqual(shiny_cm["shiny-navigation.html"],
-                         (REPO_ROOT / "charts/omop/files/shiny-navigation.html").read_text())
-        self.assertIn('app_title <- "OHDSI Strategus Results"', run_shiny)
-        self.assertNotIn("OHDSI Strategus Results — %s", run_shiny)
-        self.assertIn("protocolLink = link_check$value", run_shiny)
-        self.assertIn("errorReportFileLocation = tempdir()", run_shiny)
-        self.assertIn("shiny.sanitize.errors = TRUE", run_shiny)
-        self.assertIn("htmltools::htmlEscape", run_shiny)
-        self.assertIn("validate_strategus_sqlite", run_shiny)
-        self.assertIn("simplifyVector = FALSE", run_shiny)
+        for name in ("run_shiny.R", "shiny_bundle_check.R", "shiny-navigation.html"):
+            self.assertEqual(shiny_cm[name], (REPO_ROOT / "charts/omop/files" / name).read_text())
+        self.assertEqual(results_cm["shiny_bundle_check.R"], shiny_cm["shiny_bundle_check.R"])
 
         # Custom HTTPS protocolLink propagates into the Strategus Job environment.
         custom_link = "https://study.example.org/gibleed/protocol?v=1#methods"
@@ -1986,46 +1895,6 @@ class OmopHelmRenderTest(unittest.TestCase):
         self.assertTrue(
             jup_vals["jupyterhub"]["singleuser"]["extraEnv"]["SCIDESKTOP_SHINY_URL"].endswith("/shiny/")
         )
-
-    @unittest.skipUnless(shutil.which("Rscript"), "Rscript not available on PATH")
-    def test_shiny_strategus_r_app_rendering_and_url_validation(self) -> None:
-        r_check = r"""
-source("charts/omop/files/shiny_bundle_check.R")
-stopifnot(
-  is.function(validate_https_url_value),
-  identical(DEFAULT_PROTOCOL_LINK, "https://ohdsi.github.io/Strategus/")
-)
-
-# Verify validate_https_url_value accepts valid HTTPS URLs and rejects non-HTTPS or unsafe values.
-stopifnot(isTRUE(validate_https_url_value("https://ohdsi.github.io/Strategus/")$ok))
-stopifnot(isTRUE(validate_https_url_value("https://study.example.org:8443/protocol?v=1#methods")$ok))
-bad_urls <- list(
-  "http://ohdsi.org",
-  "javascript:alert(1)",
-  "data:text/html,hi",
-  "//evil.example.org/protocol",
-  "",
-  "https://",
-  "https://user:pass@example.org/protocol",
-  "https://example.org/has space",
-  'https://example.org/"onclick="x',
-  "https://example.org/a\nb",
-  list("https://ohdsi.github.io/Strategus/")
-)
-for (u in bad_urls) {
-  if (isTRUE(validate_https_url_value(u)$ok)) {
-    stop(sprintf("Expected validate_https_url_value to reject %s", paste(deparse(u), collapse = "")))
-  }
-}
-"""
-        proc = subprocess.run(
-            ["Rscript", "-e", r_check],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":

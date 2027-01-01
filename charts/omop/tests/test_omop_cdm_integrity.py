@@ -50,6 +50,11 @@ class IntegrityRenderTest(unittest.TestCase):
         self.assertEqual(_env(spec["containers"][0])["INTEGRITY_POLICY"], "report")
         self.assertEqual(_env(spec["containers"][0])["MIN_VISIT_LINK_PERCENT"], "90")
 
+        zero_docs = _render(*SEED, "--set", "cdmPostgres.seedJob.dataset=integrity-check",
+                            "--set", "cdmPostgres.seedJob.integrity.minVisitLinkPercent=0")
+        zero_ct = zero_docs["Job", "omop-cdm-seed-1"]["spec"]["template"]["spec"]["containers"][0]
+        self.assertEqual(_env(zero_ct)["MIN_VISIT_LINK_PERCENT"], "0")
+
     def test_audit_runs_before_the_completion_marker(self) -> None:
         data = _render(*SEED)["ConfigMap", "omop-cdm-seed-scripts"]["data"]
         r_script, shell = data["run-ddl-and-seed.R"], data["load-vocab-and-index.sh"]
@@ -87,12 +92,6 @@ class IntegrityRenderTest(unittest.TestCase):
             with self.subTest(bad):
                 self.assertNotEqual(_helm(*SEED, *[x for b in bad for x in ("--set", b)]).returncode, 0)
 
-    def test_minimum_link_percent_zero_is_kept(self) -> None:
-        docs = _render(*SEED, "--set", "cdmPostgres.seedJob.dataset=integrity-check",
-                       "--set", "cdmPostgres.seedJob.integrity.minVisitLinkPercent=0")
-        ct = docs["Job", "omop-cdm-seed-1"]["spec"]["template"]["spec"]["containers"][0]
-        self.assertEqual(_env(ct)["MIN_VISIT_LINK_PERCENT"], "0")
-
     def test_seed_and_usagi_share_one_fingerprint_function(self) -> None:
         sha = "a" * 64
         docs = _render(
@@ -104,7 +103,6 @@ class IntegrityRenderTest(unittest.TestCase):
         function = docs["ConfigMap", "omop-cdm-seed-scripts"]["data"]["vocab_fingerprint.sh"].strip()
         script = ct["command"][4]
         self.assertIn(function, script)
-        # The mismatch check must run before anything is built or published.
         self.assertLess(script.index("Keeping the current index"), script.index("mktemp -d"))
         for text in (script, docs["ConfigMap", "omop-cdm-seed-scripts"]["data"]["load-vocab-and-index.sh"]):
             subprocess.run(["bash", "-n"], input=text, text=True, check=True)

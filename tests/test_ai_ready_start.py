@@ -67,20 +67,10 @@ class AiReadyStartTests(unittest.TestCase):
             start.resolve_state_dir(home, {"AI_READY_STATE_DIR": "/home/jovyan/.ai-ready-alt"}),
             Path("/home/jovyan/.ai-ready-alt"),
         )
-
-    def test_is_unknown_alembic_revision(self) -> None:
-        self.assertTrue(
-            start.is_unknown_alembic_revision(
-                "alembic.util.exc.CommandError: Can't locate revision identified by 'b4f1a7d2c903'\n"
-            )
+        self.assertEqual(
+            start.resolve_state_dir(home, {"AI_READY_STATE_DIR": "~/custom"}),
+            Path("~/custom").expanduser(),
         )
-        self.assertTrue(
-            start.is_unknown_alembic_revision(
-                "alembic.script.revision.ResolutionError: No such revision or branch 'b4f1a7d2c903'\n"
-            )
-        )
-        self.assertFalse(start.is_unknown_alembic_revision("psycopg2.OperationalError: connection refused"))
-        self.assertFalse(start.is_unknown_alembic_revision(""))
 
     def test_migrate_succeeds_without_resetting_database(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -98,19 +88,19 @@ class AiReadyStartTests(unittest.TestCase):
             self.assertTrue(marker.exists())
 
     def test_migrate_resets_only_airflow_db_on_unknown_revision(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp)
-            first = subprocess.CompletedProcess(
-                ["/bin/airflow", "db", "migrate"],
-                1,
-                "alembic.util.exc.CommandError: Can't locate revision identified by 'b4f1a7d2c903'\n",
-            )
-            second = subprocess.CompletedProcess(["/bin/airflow", "db", "migrate"], 0, "")
-            with mock.patch.object(start.subprocess, "run", side_effect=[first, second]) as run_mock, \
-                 mock.patch.object(start, "reset_airflow_database") as reset_mock:
-                start.migrate_airflow_database({"A": "1"}, "pw", state, airflow="/bin/airflow")
-            self.assertEqual(run_mock.call_count, 2)
-            reset_mock.assert_called_once_with("pw", state)
+        for err_output in (
+            "alembic.util.exc.CommandError: Can't locate revision identified by 'b4f1a7d2c903'\n",
+            "alembic.script.revision.ResolutionError: No such revision or branch 'b4f1a7d2c903'\n",
+        ):
+            with self.subTest(err_output=err_output.strip()), tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp)
+                first = subprocess.CompletedProcess(["/bin/airflow", "db", "migrate"], 1, err_output)
+                second = subprocess.CompletedProcess(["/bin/airflow", "db", "migrate"], 0, "")
+                with mock.patch.object(start.subprocess, "run", side_effect=[first, second]) as run_mock, \
+                     mock.patch.object(start, "reset_airflow_database") as reset_mock:
+                    start.migrate_airflow_database({"A": "1"}, "pw", state, airflow="/bin/airflow")
+                self.assertEqual(run_mock.call_count, 2)
+                reset_mock.assert_called_once_with("pw", state)
 
     def test_migrate_reraises_non_revision_failures_without_reset(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -168,6 +158,24 @@ class AiReadyStartTests(unittest.TestCase):
             self.assertNotIn("mlflow", executed[1][0])
             self.assertIn("CREATE DATABASE", executed[2][0])
             self.assertIn("airflow", executed[2][0])
+
+            # Connection must still be closed in finally when cursor.execute raises.
+            marker.touch()
+
+            class FailingCursor(FakeCursor):
+                def execute(self, query, params=None):
+                    raise RuntimeError("drop failed")
+
+            class FailingConn(FakeConn):
+                def cursor(self):
+                    return FailingCursor()
+
+            failing_conn = FailingConn()
+            with mock.patch.object(start.psycopg2, "connect", return_value=failing_conn):
+                with self.assertRaisesRegex(RuntimeError, "drop failed"):
+                    start.reset_airflow_database("pw", state)
+            self.assertTrue(failing_conn.closed)
+            self.assertTrue(marker.exists())
 
 
 if __name__ == "__main__":

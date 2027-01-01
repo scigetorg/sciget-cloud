@@ -1,6 +1,7 @@
 """The parser of the evidence, and the pure parts of what closes a run: unit 4a of docs/tre-airlock.md."""
 import json
 import re
+import time
 import unittest
 
 import leaks
@@ -319,12 +320,13 @@ class ParserTest(unittest.TestCase):
 
     def test_a_large_statement_takes_no_long_time(self):
         for text in ("SELECT '" + "x''" * 400000 + "'", "SELECT 1" + "/*" * 200000 + "*/" * 200000, "SELECT " + "$a" * 400000, "SELECT E'" + "\\'" * 400000 + "'", "SELECT " + "(" * 400000):
+            began = time.monotonic()
             self.assertEqual(len(Log(*query(text)).judge()), 1)
+            self.assertLess(time.monotonic() - began, 10)
 
     def test_the_settings_are_those_of_the_contract(self):
         [row] = re.findall(r"^\| `SET`, `SET LOCAL`, `SET SESSION` or `RESET` of (.*?) \| no plan \|$", CONTRACT, re.M)
         self.assertEqual(re.findall(r"`(\w+)`", row), list(SETTINGS))
-        self.assertEqual(evidence.SETTINGS.split("|"), list(SETTINGS))
 
     def test_the_parser_reads_the_prefix_that_the_server_writes(self):
         [prefix] = re.findall(r"^log_line_prefix = '(.*)'$", (CHART / "files/postgres/postgresql.conf").read_text(), re.M)

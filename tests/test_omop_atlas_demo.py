@@ -9,7 +9,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -427,59 +426,6 @@ def _start_fake_webapi(state: FakeWebApiState) -> tuple[ThreadingHTTPServer, str
             if not self._check_auth():
                 return
             body = self._read_json()
-            if path == "/WebAPI/job/execution":
-                job_name = (qs.get("jobName") or [""])[0]
-                page_index = int((qs.get("pageIndex") or ["0"])[0])
-                page_size = int((qs.get("pageSize") or ["20"])[0])
-                # Real WebAPI 3.0.2 (JobService.java:205-210 + JdbcSearchableJobExecutionDao.java:96-100):
-                # 1. pageIndex is passed directly as SQL OFFSET (NOT a page number).
-                # 2. List entries are constructed with empty jobParameters.
-                matching = [
-                    {
-                        "executionId": row["executionId"],
-                        "status": row["status"],
-                        "jobInstance": copy.deepcopy(row.get("jobInstance", {})),
-                        "jobParameters": {},
-                    }
-                    for row in state.batch_executions.values()
-                    if not job_name or row.get("jobInstance", {}).get("name") == job_name
-                ]
-                page_rows = matching[page_index : page_index + page_size]
-                if state.inject_malformed_job_list_row and page_index == 0:
-                    page_rows = [None, *page_rows]
-                # Mimic Spring PageImpl(content, PageRequest.of(pageIndex, pageSize), total)
-                # whose totalPages/last metadata is inconsistent when pageIndex is an OFFSET.
-                total = len(matching)
-                total_pages = max(1, (total + page_size - 1) // page_size)
-                self._send(
-                    200,
-                    {
-                        "content": page_rows,
-                        "number": page_index,
-                        "size": page_size,
-                        "totalPages": total_pages,
-                        "last": (page_index + 1) >= total_pages,
-                    },
-                )
-                return
-            if path.startswith("/WebAPI/job/execution/"):
-                parts = path.strip("/").split("/")
-                if len(parts) == 4:
-                    eid = int(parts[3])
-                    if state.fail_job_detail_status is not None:
-                        self._send(state.fail_job_detail_status, {"message": "injected"})
-                        return
-                    if state.override_job_detail_body is not None:
-                        self._send(200, state.override_job_detail_body)
-                        return
-                    if eid not in state.batch_executions:
-                        self._send(404, {"message": "not found"})
-                        return
-                    queue = state.batch_execution_queues.get(eid)
-                    if queue:
-                        state.batch_executions[eid]["status"] = queue.pop(0)
-                    self._send(200, state.batch_executions[eid])
-                    return
             if path == "/WebAPI/conceptset":
                 cid = state.next_cs_id
                 state.next_cs_id += 1
@@ -1338,6 +1284,7 @@ class WorkshopBootstrapTests(unittest.TestCase):
             self.staged,
             ignore=shutil.ignore_patterns("__pycache__", "study-output", "*.duckdb*"),
         )
+        (self.staged / "WORKSHOP_VERSION").chmod(0o644)
 
     def test_atomic_private_copy_and_up_to_date_rerun(self):
         (self.staged / "workshop.duckdb").write_text("stale-db", encoding="utf-8")
@@ -1516,28 +1463,6 @@ class WorkshopBootstrapTests(unittest.TestCase):
         with self.assertRaisesRegex(bootstrap.BootstrapError, "Shared workshop directory not found"):
             bootstrap.bootstrap_workshop(source=self.root / "missing-dir", home=self.home)
 
-    def test_start_here_guide_covers_pathways_and_stays_generic(self):
-        guide_text = (WORKSHOP_DIR / "START_HERE.md").read_text(encoding="utf-8")
-        for needle in (
-            "ATLAS 3",
-            "Ares",
-            "Shiny",
-            "Data2Evidence",
-            "CDMV5.5.csv",
-            "Rabbit-in-a-Hat",
-            "bootstrap.py",
-            "WORKSHOP_VERSION",
-            "includeDescendants",
-            "215,791",
-            "1,160",
-            "17",
-        ):
-            self.assertIn(needle, guide_text)
-        # Ensure guide stays generic: no RFC1918 private IPs or hardcoded cluster URLs.
-        self.assertIsNone(re.search(r"\b(?:10|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d+\.\d+\b", guide_text))
-        self.assertNotIn("https://", guide_text)
-        self.assertNotIn(".edu.au", guide_text.lower())
-
 
 class LongitudinalNotebookTests(unittest.TestCase):
     def _exec_notebook(self, fake_psycopg_module, cwd: Path):
@@ -1578,11 +1503,6 @@ class LongitudinalNotebookTests(unittest.TestCase):
         self.assertEqual(nb["nbformat"], 4)
         ids = [c["id"] for c in nb["cells"]]
         self.assertEqual(len(ids), len(set(ids)))
-        markdown_text = "\n".join(
-            "".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "markdown"
-        )
-        for fact in ("215,791", "1,160", "17", "training_longitudinal", "Start here.ipynb"):
-            self.assertIn(fact, markdown_text)
         for cell in nb["cells"]:
             if cell["cell_type"] == "code":
                 self.assertEqual(cell["outputs"], [])

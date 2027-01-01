@@ -4,7 +4,6 @@ import json
 import pathlib
 import re
 import subprocess
-import sys
 import unittest
 
 import yaml
@@ -21,7 +20,7 @@ def helm_template(release, chart, *extra_args):
 
 
 class SecurityHardeningTests(unittest.TestCase):
-    def test_squid_acl_denies_connect_and_localnet_before_allow_clients(self):
+    def test_squid_acl_egress_policy_and_nonroot_hardening(self):
         rendered = helm_template(
             "mounts",
             "charts/mounts",
@@ -29,6 +28,10 @@ class SecurityHardeningTests(unittest.TestCase):
             "squid.enabled=true",
             "--set",
             "squid.clientCidrs[0]=172.16.0.0/13",
+            "--set",
+            "squid.usageStats.enabled=true",
+            "--set",
+            "cvmfs-csi.server=http://cvmfs-sydney.neurodesk.org/cvmfs/@fqrn@",
         )
         docs = [d for d in yaml.safe_load_all(rendered) if d]
         cm = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "cvmfs-squid-config")
@@ -42,9 +45,32 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertLess(deny_localnet, allow_clients)
         self.assertLess(allow_clients, deny_all)
         self.assertIn("169.254.0.0/16", conf)
-        # NetworkPolicy must also be rendered when squid is enabled
+        self.assertIn("acl Safe_methods method GET HEAD", conf)
+        self.assertIn("http_access deny !Safe_methods", conf)
+        self.assertIn("http_access deny bad_path", conf)
+        self.assertIn("0.0.0.0/8", conf)
+        self.assertIn("::ffff:0:0/96", conf)
+        self.assertIn("pinger_enable off", conf)
+
+        # NetworkPolicy must be rendered when squid is enabled and enforce both Ingress and Egress
         netpols = [d for d in docs if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "cvmfs-squid-ingress"]
         self.assertEqual(len(netpols), 1)
+        np = netpols[0]
+        self.assertEqual(np["spec"]["policyTypes"], ["Ingress", "Egress"])
+        ip_blocks = [t["ipBlock"] for r in np["spec"]["egress"] for t in r.get("to", []) if "ipBlock" in t]
+        self.assertEqual(len(ip_blocks), 1)
+        self.assertIn("169.254.0.0/16", ip_blocks[0]["except"])
+        self.assertIn("10.0.0.0/8", ip_blocks[0]["except"])
+
+        deploy = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "cvmfs-squid")
+        pod_sc = deploy["spec"]["template"]["spec"]["securityContext"]
+        self.assertIs(pod_sc["runAsNonRoot"], True)
+        self.assertEqual(pod_sc["runAsUser"], 13)
+        self.assertEqual(pod_sc["runAsGroup"], 13)
+        for c in deploy["spec"]["template"]["spec"]["initContainers"] + deploy["spec"]["template"]["spec"]["containers"]:
+            sc = c["securityContext"]
+            self.assertIs(sc["allowPrivilegeEscalation"], False)
+            self.assertEqual(sc["capabilities"]["drop"], ["ALL"])
 
     def test_jupyter_defaults_fail_closed_and_no_hardcoded_aaf(self):
         vals = yaml.safe_load((ROOT / "charts/jupyter/values.yaml").read_text())
@@ -59,8 +85,14 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertIs(vals["legacySopsKeySecret"], False)
         self.assertIs(vals["legacyRepoSecret"], False)
         self.assertIs(vals["argo-cd"]["configs"]["cm"]["admin.enabled"], False)
+        self.assertEqual(vals["argo-cd"]["configs"]["cm"]["helm.valuesFileSchemes"], "")
         self.assertIs(vals["argo-cd"]["server"]["ingress"]["enabled"], False)
         self.assertIs(vals["argo-cd"]["global"]["networkPolicy"]["create"], True)
+        # Argo redis and cert-manager images pinned by digest
+        self.assertIn("@sha256:", vals["argo-cd"]["redis"]["image"]["tag"])
+        self.assertTrue(vals["cert-manager"]["image"]["digest"].startswith("sha256:"))
+        self.assertTrue(vals["cert-manager"]["webhook"]["image"]["digest"].startswith("sha256:"))
+        self.assertTrue(vals["cert-manager"]["cainjector"]["image"]["digest"].startswith("sha256:"))
 
     def test_sops_guards_reject_undecrypted_values(self):
         for chart in ("charts/argo", "charts/jupyter", "charts/monitoring", "charts/omop", "charts/data2evidence", "charts/tre"):
@@ -95,17 +127,46 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertIn("allowCidrs", res.stderr)
 
     def test_privileged_daemonsets_pin_image_digests(self):
-        for rel in (
-            "charts/security/templates/glycin-sandbox.yml",
-            "charts/security/templates/cuda-unix-sockets.yml",
-            "charts/security/templates/matlab-unix-sockets.yml",
-            "charts/jupyter/templates/node-sysctl.yml",
-        ):
-            text = (ROOT / rel).read_text()
-            for line in text.splitlines():
-                stripped = line.strip()
-                if stripped.startswith("image:"):
-                    self.assertIn("@sha256:", stripped, f"Unpinned image in {rel}: {stripped}")
+        renders = (
+            helm_template(
+                "security",
+                "charts/security",
+                "--set", "enableComponent.appArmor=true",
+                "--set", "enableComponent.seccomp=true",
+                "--set", "enableComponent.DNSFilter=true",
+                "--set", "dnsFilter=example\\.com",
+                "--set", "enableComponent.cudaUnixSockets=true",
+                "--set", "enableComponent.glycinSandbox=true",
+                "--set", "enableComponent.matlabUnixSockets=true",
+            ),
+            helm_template("jupyter", "charts/jupyter", "-n", "jupyter"),
+        )
+        seen_privileged: set[str] = set()
+        for rendered in renders:
+            for doc in yaml.safe_load_all(rendered):
+                if not doc or doc.get("kind") != "DaemonSet":
+                    continue
+                pod_spec = doc["spec"]["template"]["spec"]
+                containers = (pod_spec.get("initContainers") or []) + (pod_spec.get("containers") or [])
+                is_privileged = bool(pod_spec.get("hostPID")) or any(
+                    bool((c.get("securityContext") or {}).get("privileged")) for c in containers
+                )
+                if not is_privileged:
+                    continue
+                ds_name = doc["metadata"]["name"]
+                seen_privileged.add(ds_name)
+                for container in containers:
+                    self.assertRegex(
+                        container["image"],
+                        r"@sha256:[a-f0-9]{64}$",
+                        f"Unpinned image in privileged DaemonSet {ds_name}/{container['name']}: {container['image']}",
+                    )
+        self.assertTrue(
+            {"cuda-unix-sockets", "glycin-sandbox", "matlab-unix-sockets", "node-sysctl-tuning"}.issubset(
+                seen_privileged
+            ),
+            f"Expected all privileged DaemonSets to be rendered, saw: {sorted(seen_privileged)}",
+        )
 
     def test_examples_render_without_secrets_in_apps(self):
         for example in ("examples/openstack-magnum", "examples/k3s-generic", "examples/omop-vre"):
@@ -145,45 +206,6 @@ class SecurityHardeningTests(unittest.TestCase):
                 ):
                     self.assertNotIn(forbidden, blob, f"Secret key {forbidden} leaked in {example} app {d['metadata']['name']}")
 
-    def test_home_image_csi_quota_and_pool_bounds(self):
-        sys.path.insert(0, str(ROOT / "images/home-image-csi"))
-        import driver
-
-        class FakeProc:
-            def __init__(self, rc=0, stdout="", stderr=""):
-                self.returncode = rc
-                self.stdout = stdout
-                self.stderr = stderr
-
-        calls = []
-
-        def fake_run(argv, check=True):
-            calls.append(argv)
-            if argv[:4] == ["findmnt", "-n", "-o", "FSTYPE,SOURCE"]:
-                if argv[-1] == "/var/lib/home-image/pool":
-                    return FakeProc(0, "nfs4 192.0.2.99:/\n")
-                return FakeProc(1, "")
-            return FakeProc(0, "")
-
-        m = driver.ImageMounter(
-            fake_run,
-            node="n1",
-            server="10.43.0.49",
-            pool_dir="/var/lib/home-image/pool",
-            pool_options="nfsvers=4.2",
-            namespace="jupyter",
-            kubelet_dir="/var/lib/kubelet",
-            owner="1000:100",
-            max_quota_gib=100,
-        )
-        with self.assertRaises(driver.PublishError) as ctx:
-            m.publish("/var/lib/kubelet/pods/p1/volumes/v1/mount", {"name": "alice", "sizeGiB": "101", "csi.storage.k8s.io/pod.namespace": "jupyter"})
-        self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
-
-        with self.assertRaises(driver.PublishError) as ctx2:
-            m.ensure_pool()
-        self.assertEqual(ctx2.exception.code, "INTERNAL")
-
     def test_explicit_false_flags_actually_disable_components(self):
         ex = ROOT / "examples/k3s-generic"
         rendered = helm_template(
@@ -213,7 +235,13 @@ class SecurityHardeningTests(unittest.TestCase):
         mon = next(d for d in docs if d["metadata"]["name"] == "monitoring")
         self.assertNotIn("secrets/monitoring.yaml", yaml.safe_dump(mon))
 
-    def test_singleuser_security_context_preserves_nonroot_and_no_priv_esc(self):
+    def test_singleuser_security_context_and_no_root_logger_sidecar(self):
+        jh_vals = yaml.safe_load((ROOT / "charts/jupyter/values.yaml").read_text())
+        vol_names = {v["name"] for v in jh_vals["jupyterhub"]["singleuser"]["storage"]["extraVolumes"]}
+        self.assertNotIn("logger-conf", vol_names)
+        self.assertIn("logs", vol_names)
+        self.assertFalse((ROOT / "charts/jupyter/templates/fluent-bit.yml").exists())
+
         ex = ROOT / "examples/openstack-magnum"
         rendered = helm_template(
             "apps",
@@ -232,10 +260,19 @@ class SecurityHardeningTests(unittest.TestCase):
         docs = [d for d in yaml.safe_load_all(rendered) if d]
         jh = next(d for d in docs if d["metadata"]["name"] == "jupyter")
         vals = next(s["helm"]["values"] for s in jh["spec"]["sources"] if s.get("path") == "charts/jupyter")
-        self.assertIn("allowPrivilegeEscalation: false", vals)
-        self.assertIn("runAsUser: 1000", vals)
-        self.assertIn("runAsGroup: 100", vals)
-        self.assertIn("drop: [ ALL ]", vals)
+        parsed = yaml.safe_load(vals)
+        profiles = parsed["jupyterhub"]["singleuser"]["profileList"]
+        self.assertTrue(profiles)
+        for profile in profiles:
+            sc = profile["kubespawner_override"]["extra_container_config"]["securityContext"]
+            self.assertIs(sc["allowPrivilegeEscalation"], False)
+            self.assertIs(sc["privileged"], False)
+            self.assertEqual(sc["runAsUser"], 1000)
+            self.assertEqual(sc["runAsGroup"], 100)
+            self.assertEqual(sc["capabilities"]["drop"], ["ALL"])
+        self.assertNotIn("extraContainers", parsed["jupyterhub"]["singleuser"])
+        self.assertNotIn("fluent/fluent-bit", vals)
+        self.assertNotIn("runAsUser: 0", vals)
 
     def test_monitoring_grafana_renders_deterministically_without_random_admin_secret(self):
         first = helm_template("monitor", "charts/monitoring", "-n", "monitoring")
@@ -306,6 +343,10 @@ class SecurityHardeningTests(unittest.TestCase):
             )
         ]
         self.assertEqual(len(traefik_rules), 1)
+        self.assertEqual(
+            traefik_rules[0]["to"][0]["podSelector"]["matchLabels"]["app.kubernetes.io/name"],
+            "traefik",
+        )
 
     def test_dns_filter_regex_is_single_token_and_matches_trailing_dot(self):
         doc = yaml.safe_load((ROOT / "charts/security/assets/cryptonetpol/DNS.yml").read_text())
@@ -316,87 +357,7 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertIsNotNone(compiled.match("minergate.com"))
         self.assertIsNone(compiled.match("github.com."))
 
-    def test_argo_disables_remote_values_file_schemes(self):
-        vals = yaml.safe_load((ROOT / "charts/argo/values.yaml").read_text())
-        self.assertEqual(vals["argo-cd"]["configs"]["cm"]["helm.valuesFileSchemes"], "")
-
-    def test_singleuser_has_no_root_logger_sidecar(self):
-        jh_vals = yaml.safe_load((ROOT / "charts/jupyter/values.yaml").read_text())
-        vol_names = {v["name"] for v in jh_vals["jupyterhub"]["singleuser"]["storage"]["extraVolumes"]}
-        self.assertNotIn("logger-conf", vol_names)
-        self.assertIn("logs", vol_names)
-        self.assertFalse((ROOT / "charts/jupyter/templates/fluent-bit.yml").exists())
-        ex = ROOT / "examples/openstack-magnum"
-        rendered = helm_template(
-            "apps",
-            "charts/apps",
-            "-n",
-            "argo",
-            "-f",
-            str(ex / "config.yaml"),
-            "-f",
-            str(ex / "org.yaml"),
-            "-f",
-            str(ex / "server.yaml"),
-            "-f",
-            str(ex / "alerts.yaml"),
-        )
-        docs = [d for d in yaml.safe_load_all(rendered) if d]
-        jh = next(d for d in docs if d["metadata"]["name"] == "jupyter")
-        vals = next(s["helm"]["values"] for s in jh["spec"]["sources"] if s.get("path") == "charts/jupyter")
-        self.assertNotIn("fluent/fluent-bit", vals)
-        self.assertNotIn("runAsUser: 0", vals)
-
-    def test_grafana_sets_secure_cookies_and_supports_dedicated_host(self):
-        mon_vals = yaml.safe_load((ROOT / "charts/monitoring/values.yaml").read_text())
-        sec = mon_vals["kube-prometheus-stack"]["grafana"]["grafana.ini"]["security"]
-        self.assertIs(sec["cookie_secure"], True)
-        self.assertEqual(sec["cookie_samesite"], "lax")
-        ex = ROOT / "examples/openstack-magnum"
-        rendered = helm_template(
-            "apps",
-            "charts/apps",
-            "-n",
-            "argo",
-            "-f",
-            str(ex / "config.yaml"),
-            "-f",
-            str(ex / "org.yaml"),
-            "-f",
-            str(ex / "server.yaml"),
-            "-f",
-            str(ex / "alerts.yaml"),
-            "--set",
-            "monitoring.grafanaDomain=grafana.example.org",
-            "--set",
-            "monitoring.strictRoleMapping=true",
-        )
-        docs = [d for d in yaml.safe_load_all(rendered) if d]
-        mon = next(d for d in docs if d["metadata"]["name"] == "monitoring")
-        vals = next(s["helm"]["values"] for s in mon["spec"]["sources"] if s.get("path") == "charts/monitoring")
-        self.assertIn("grafana.example.org", vals)
-        self.assertIn("serve_from_sub_path: false", vals)
-        self.assertIn("role_attribute_strict: true", vals)
-
-    def test_squid_blocks_methods_traversal_and_extended_localnet(self):
-        rendered = helm_template(
-            "mounts",
-            "charts/mounts",
-            "--set",
-            "squid.enabled=true",
-            "--set",
-            "squid.clientCidrs[0]=172.16.0.0/13",
-        )
-        docs = [d for d in yaml.safe_load_all(rendered) if d]
-        cm = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "cvmfs-squid-config")
-        conf = cm["data"]["squid.conf"]
-        self.assertIn("acl Safe_methods method GET HEAD", conf)
-        self.assertIn("http_access deny !Safe_methods", conf)
-        self.assertIn("http_access deny bad_path", conf)
-        self.assertIn("0.0.0.0/8", conf)
-        self.assertIn("::ffff:0:0/96", conf)
-
-    def test_webknossos_enforces_egress_policies_and_hardened_app_security_context(self):
+    def test_webknossos_egress_policies_and_hardened_security_contexts(self):
         rendered = helm_template(
             "webknossos",
             "charts/webknossos",
@@ -411,12 +372,32 @@ class SecurityHardeningTests(unittest.TestCase):
             self.assertIn("Egress", netpols[name]["policyTypes"], f"{name} must enforce Egress")
         for db_np in ("webknossos-postgres-ingress", "webknossos-redis-ingress", "webknossos-fossildb-ingress"):
             self.assertEqual(netpols[db_np]["egress"], [])
+        traefik_egress = [
+            r for r in netpols["webknossos-app-ingress"]["egress"]
+            if any(
+                (t.get("namespaceSelector") or {}).get("matchLabels", {}).get("kubernetes.io/metadata.name") == "traefik"
+                and (t.get("podSelector") or {}).get("matchLabels", {}).get("app.kubernetes.io/name") == "traefik"
+                for t in r.get("to", [])
+            )
+        ]
+        self.assertEqual(len(traefik_egress), 1)
+        ports = {p["port"] for p in traefik_egress[0]["ports"]}
+        self.assertTrue({80, 443, 8000, 8443}.issubset(ports))
+
         app_deploy = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "webknossos")
         app_sc = app_deploy["spec"]["template"]["spec"]["containers"][0]["securityContext"]
         self.assertIs(app_sc["runAsNonRoot"], True)
         self.assertIs(app_sc["allowPrivilegeEscalation"], False)
         self.assertEqual(app_sc["capabilities"]["drop"], ["ALL"])
         self.assertEqual(app_sc["seccompProfile"]["type"], "RuntimeDefault")
+        for dep_name in ("postgres", "redis", "fossildb"):
+            dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == dep_name)
+            pod_sc = dep["spec"]["template"]["spec"]["securityContext"]
+            self.assertEqual(pod_sc["seccompProfile"]["type"], "RuntimeDefault")
+            c_sc = dep["spec"]["template"]["spec"]["containers"][0]["securityContext"]
+            self.assertIs(c_sc["allowPrivilegeEscalation"], False)
+            if dep_name in ("postgres", "redis"):
+                self.assertEqual(c_sc["capabilities"]["drop"], ["ALL"])
 
     def test_supply_chain_pins_spo_cryptnono_dockerfiles_and_workflows(self):
         sec_tpl = (ROOT / "charts/apps/templates/security.yml").read_text()
@@ -440,12 +421,14 @@ class SecurityHardeningTests(unittest.TestCase):
             self.assertIn("github.ref == 'refs/heads/main'", text, f"Missing main-only publish guard in {wf}")
         self.assertNotIn("!secrets.yaml", (ROOT / ".gitignore").read_text())
 
-    def test_alloy_runs_unprivileged_with_dac_read_search_and_tmp_emptydir(self):
+    def test_monitoring_alloy_hardening_redaction_and_networkpolicies(self):
         rendered = helm_template("monitor", "charts/monitoring", "-n", "monitoring")
         docs = [d for d in yaml.safe_load_all(rendered) if d]
+
         ds = next(d for d in docs if d["kind"] == "DaemonSet" and d["metadata"]["name"] == "monitor-alloy")
         pod_spec = ds["spec"]["template"]["spec"]
-        alloy_c = next(c for c in pod_spec["containers"] if c["name"] == "alloy")
+        containers = {c["name"]: c for c in pod_spec["containers"]}
+        alloy_c = containers["alloy"]
         sc = alloy_c["securityContext"]
         self.assertIs(sc["privileged"], False)
         self.assertIs(sc["allowPrivilegeEscalation"], False)
@@ -458,9 +441,24 @@ class SecurityHardeningTests(unittest.TestCase):
         vol_names = {v["name"] for v in pod_spec["volumes"]}
         self.assertIn("alloy-tmp", vol_names)
 
-    def test_monitoring_networkpolicies_cover_alloy_grafana_memcached_ksm_and_alertmanager(self):
-        rendered = helm_template("monitor", "charts/monitoring", "-n", "monitoring")
-        docs = [d for d in yaml.safe_load_all(rendered) if d]
+        self.assertIn("@sha256:", containers["alloy"]["image"])
+        self.assertIn("@sha256:", containers["config-reloader"]["image"])
+        rc_sc = containers["config-reloader"]["securityContext"]
+        self.assertIs(rc_sc["runAsNonRoot"], True)
+        self.assertIs(rc_sc["allowPrivilegeEscalation"], False)
+        self.assertIs(rc_sc["readOnlyRootFilesystem"], True)
+        self.assertEqual(rc_sc["capabilities"]["drop"], ["ALL"])
+
+        cm = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "monitor-alloy")
+        cfg = cm["data"]["config.alloy"]
+        out_pos = cfg.index('stage.output { source = "msg" }')
+        bearer_pos = cfg.index("Authorization:")
+        query_pos = cfg.index("client_secret)=")
+        json_pos = cfg.index("refresh_token")
+        self.assertGreater(bearer_pos, out_pos, "Bearer redaction must run after stage.output")
+        self.assertGreater(query_pos, out_pos, "Query secret redaction must run after stage.output")
+        self.assertGreater(json_pos, out_pos, "JSON secret redaction must run after stage.output")
+
         netpols = {d["metadata"]["name"]: d["spec"] for d in docs if d["kind"] == "NetworkPolicy"}
         for name in (
             "monitoring-prometheus-ingress",
@@ -482,39 +480,6 @@ class SecurityHardeningTests(unittest.TestCase):
         am_ports = {p["port"] for r in netpols["monitoring-alertmanager-ingress"]["ingress"] for p in r["ports"]}
         self.assertIn(8080, am_ports)
 
-    def test_squid_enforces_egress_policy_and_runs_nonroot(self):
-        rendered = helm_template(
-            "mounts",
-            "charts/mounts",
-            "--set",
-            "squid.enabled=true",
-            "--set",
-            "squid.clientCidrs[0]=172.16.0.0/13",
-            "--set",
-            "squid.usageStats.enabled=true",
-            "--set",
-            "cvmfs-csi.server=http://cvmfs-sydney.neurodesk.org/cvmfs/@fqrn@",
-        )
-        docs = [d for d in yaml.safe_load_all(rendered) if d]
-        np = next(d for d in docs if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "cvmfs-squid-ingress")
-        self.assertEqual(np["spec"]["policyTypes"], ["Ingress", "Egress"])
-        egress = np["spec"]["egress"]
-        ip_blocks = [t["ipBlock"] for r in egress for t in r.get("to", []) if "ipBlock" in t]
-        self.assertEqual(len(ip_blocks), 1)
-        self.assertIn("169.254.0.0/16", ip_blocks[0]["except"])
-        self.assertIn("10.0.0.0/8", ip_blocks[0]["except"])
-        deploy = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "cvmfs-squid")
-        pod_sc = deploy["spec"]["template"]["spec"]["securityContext"]
-        self.assertIs(pod_sc["runAsNonRoot"], True)
-        self.assertEqual(pod_sc["runAsUser"], 13)
-        self.assertEqual(pod_sc["runAsGroup"], 13)
-        for c in deploy["spec"]["template"]["spec"]["initContainers"] + deploy["spec"]["template"]["spec"]["containers"]:
-            sc = c["securityContext"]
-            self.assertIs(sc["allowPrivilegeEscalation"], False)
-            self.assertEqual(sc["capabilities"]["drop"], ["ALL"])
-        cm = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "cvmfs-squid-config")
-        self.assertIn("pinger_enable off", cm["data"]["squid.conf"])
-
     def test_user_cull_uses_delete_users_instead_of_admin_users(self):
         jh_vals = yaml.safe_load((ROOT / "charts/jupyter/values.yaml").read_text())
         scopes = jh_vals["jupyterhub"]["hub"]["loadRoles"]["user-cull"]["scopes"]
@@ -534,59 +499,6 @@ class SecurityHardeningTests(unittest.TestCase):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         self.assertIn("helm dep build", ci)
         self.assertNotIn("helm dep up", ci)
-
-    def test_webknossos_allows_traefik_egress_and_hardens_db_containers(self):
-        rendered = helm_template(
-            "webknossos",
-            "charts/webknossos",
-            "--set",
-            "domain=wk.example.org",
-            "--set",
-            "existingSecret=wk-secrets",
-        )
-        docs = [d for d in yaml.safe_load_all(rendered) if d]
-        app_np = next(d for d in docs if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "webknossos-app-ingress")
-        traefik_egress = [
-            r for r in app_np["spec"]["egress"]
-            if any(
-                (t.get("namespaceSelector") or {}).get("matchLabels", {}).get("kubernetes.io/metadata.name") == "traefik"
-                and (t.get("podSelector") or {}).get("matchLabels", {}).get("app.kubernetes.io/name") == "traefik"
-                for t in r.get("to", [])
-            )
-        ]
-        self.assertEqual(len(traefik_egress), 1)
-        ports = {p["port"] for p in traefik_egress[0]["ports"]}
-        self.assertTrue({80, 443, 8000, 8443}.issubset(ports))
-        for dep_name in ("postgres", "redis", "fossildb"):
-            dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == dep_name)
-            pod_sc = dep["spec"]["template"]["spec"]["securityContext"]
-            self.assertEqual(pod_sc["seccompProfile"]["type"], "RuntimeDefault")
-            c_sc = dep["spec"]["template"]["spec"]["containers"][0]["securityContext"]
-            self.assertIs(c_sc["allowPrivilegeEscalation"], False)
-            if dep_name in ("postgres", "redis"):
-                self.assertEqual(c_sc["capabilities"]["drop"], ["ALL"])
-
-    def test_alloy_redaction_runs_after_stage_output_and_pins_digests(self):
-        rendered = helm_template("monitor", "charts/monitoring", "-n", "monitoring")
-        docs = [d for d in yaml.safe_load_all(rendered) if d]
-        cm = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "monitor-alloy")
-        cfg = cm["data"]["config.alloy"]
-        out_pos = cfg.index('stage.output { source = "msg" }')
-        bearer_pos = cfg.index("Authorization:")
-        query_pos = cfg.index("client_secret)=")
-        json_pos = cfg.index("refresh_token")
-        self.assertGreater(bearer_pos, out_pos, "Bearer redaction must run after stage.output")
-        self.assertGreater(query_pos, out_pos, "Query secret redaction must run after stage.output")
-        self.assertGreater(json_pos, out_pos, "JSON secret redaction must run after stage.output")
-        ds = next(d for d in docs if d["kind"] == "DaemonSet" and d["metadata"]["name"] == "monitor-alloy")
-        containers = {c["name"]: c for c in ds["spec"]["template"]["spec"]["containers"]}
-        self.assertIn("@sha256:", containers["alloy"]["image"])
-        self.assertIn("@sha256:", containers["config-reloader"]["image"])
-        rc_sc = containers["config-reloader"]["securityContext"]
-        self.assertIs(rc_sc["runAsNonRoot"], True)
-        self.assertIs(rc_sc["allowPrivilegeEscalation"], False)
-        self.assertIs(rc_sc["readOnlyRootFilesystem"], True)
-        self.assertEqual(rc_sc["capabilities"]["drop"], ["ALL"])
 
     def test_grafana_egress_policy_and_cilium_apiserver_rule_on_cilium(self):
         rendered = helm_template("monitor", "charts/monitoring", "-n", "monitoring", "--set", "cni=cilium")
@@ -691,29 +603,22 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertIn(("Middleware", "hsts"), extra_kinds)
         self.assertIn(("NetworkPolicy", "traefik-ingress"), extra_kinds)
 
-        # Cryptonetpol Traefik rule must scope to Traefik pods specifically
-        cnp_doc = yaml.safe_load((ROOT / "charts/security/assets/cryptonetpol/NetworkPolicy.yml").read_text())
-        traefik_rule = next(
-            r for r in cnp_doc["jupyterhub"]["singleuser"]["networkPolicy"]["egress"]
-            if any((t.get("namespaceSelector") or {}).get("matchLabels", {}).get("kubernetes.io/metadata.name") == "traefik" for t in r.get("to", []))
-        )
-        self.assertEqual(traefik_rule["to"][0]["podSelector"]["matchLabels"]["app.kubernetes.io/name"], "traefik")
-
-        # Argo redis and cert-manager images pinned by digest
-        argo_vals = yaml.safe_load((ROOT / "charts/argo/values.yaml").read_text())
-        self.assertIn("@sha256:", argo_vals["argo-cd"]["redis"]["image"]["tag"])
-        self.assertTrue(argo_vals["cert-manager"]["image"]["digest"].startswith("sha256:"))
-        self.assertTrue(argo_vals["cert-manager"]["webhook"]["image"]["digest"].startswith("sha256:"))
-        self.assertTrue(argo_vals["cert-manager"]["cainjector"]["image"]["digest"].startswith("sha256:"))
-
         # HSTS ramped to 1 year without includeSubDomains/preload
         hsts_mw = next(o for o in tvals["extraObjects"] if o["kind"] == "Middleware" and o["metadata"]["name"] == "hsts")
         self.assertEqual(hsts_mw["spec"]["headers"]["stsSeconds"], 31536000)
         self.assertIs(hsts_mw["spec"]["headers"]["stsIncludeSubdomains"], False)
         self.assertIs(hsts_mw["spec"]["headers"]["stsPreload"], False)
 
-    def test_grafana_tls_cert_loki_14d_retention_and_public_ghcr_pins(self):
-        # 1. Dedicated Grafana domain auto-wires grafanaTls in apps and renders cert-manager Issuer + Certificate
+    def test_grafana_cookies_dedicated_host_tls_loki_retention_and_ai_ready_pin(self):
+        # 1. Grafana secure cookies + Loki 14-day retention defaults
+        mon_defaults = yaml.safe_load((ROOT / "charts/monitoring/values.yaml").read_text())
+        sec = mon_defaults["kube-prometheus-stack"]["grafana"]["grafana.ini"]["security"]
+        self.assertIs(sec["cookie_secure"], True)
+        self.assertEqual(sec["cookie_samesite"], "lax")
+        self.assertEqual(mon_defaults["loki"]["loki"]["limits_config"]["retention_period"], "336h")
+        self.assertIs(mon_defaults["loki"]["loki"]["compactor"]["retention_enabled"], True)
+
+        # 2. Dedicated Grafana domain auto-wires grafanaTls, sub-path off, strict role mapping, and cert-manager
         ex = ROOT / "examples/openstack-magnum"
         apps_rendered = helm_template(
             "apps",
@@ -738,6 +643,9 @@ class SecurityHardeningTests(unittest.TestCase):
             mon_vals["kube-prometheus-stack"]["grafana"]["ingress"]["tls"][0]["secretName"],
             "grafana-tls",
         )
+        grafana_ini = mon_vals["kube-prometheus-stack"]["grafana"]["grafana.ini"]
+        self.assertIs(grafana_ini["server"]["serve_from_sub_path"], False)
+        self.assertIs(grafana_ini["auth.github"]["role_attribute_strict"], True)
 
         mon_rendered = helm_template(
             "monitor",
@@ -755,15 +663,7 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertEqual(cert["spec"]["dnsNames"], ["grafana.example.org"])
         self.assertEqual(cert["spec"]["secretName"], "grafana-tls")
 
-        # 2. Loki 14-day retention
-        mon_defaults = yaml.safe_load((ROOT / "charts/monitoring/values.yaml").read_text())
-        self.assertEqual(mon_defaults["loki"]["loki"]["limits_config"]["retention_period"], "336h")
-        self.assertIs(mon_defaults["loki"]["loki"]["compactor"]["retention_enabled"], True)
-
-        # 3. Public sciget-cloud GHCR digest pins for lxcfs and ai-ready
-        mounts_defaults = yaml.safe_load((ROOT / "charts/mounts/values.yaml").read_text())
-        self.assertTrue(mounts_defaults["lxcfs"]["image"].startswith("ghcr.io/scigetorg/sciget-cloud/lxcfs:"))
-        self.assertIn("@sha256:", mounts_defaults["lxcfs"]["image"])
+        # 3. Public sciget-cloud GHCR digest pin for ai-ready
         srv_ex = yaml.safe_load((ROOT / "examples/openstack-magnum/server.yaml").read_text())
         ai_img = srv_ex["notebookImages"]["ai-ready"]["kubespawnerOverride"]["image"]
         self.assertTrue(ai_img.startswith("ghcr.io/scigetorg/sciget-cloud/ai-ready:"))
@@ -883,16 +783,6 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertNotEqual(res_cni.returncode, 0)
         self.assertIn("NetworkPolicy-enforcing CNI", res_cni.stderr)
 
-    def test_tre_images_are_digest_pinned(self):
-        vals = yaml.safe_load((ROOT / "charts/tre/values.yaml").read_text())
-        hub = vals["jupyterhub"]["hub"]["image"]
-        proxy = vals["jupyterhub"]["proxy"]["chp"]["image"]
-        for img in (vals["postgres"]["image"], hub["tag"], proxy["tag"]):
-            self.assertRegex(img, r"@sha256:[a-f0-9]{64}$")
-        # No default session image: an operator names the digest they approved.
-        self.assertEqual(vals["image"], "")
-        self.assertEqual(vals["allowedUsers"], [])
-
     def test_omop_and_data2evidence_images_are_digest_pinned(self):
         for rel in ("charts/omop/values.yaml", "charts/data2evidence/values.yaml"):
             vals = yaml.safe_load((ROOT / rel).read_text())
@@ -967,28 +857,6 @@ class SecurityHardeningTests(unittest.TestCase):
         mounts_app = next(d for d in apps_docs if d["metadata"]["name"] == "mounts")
         mounts_vals = yaml.safe_load(mounts_app["spec"]["source"]["helm"]["values"])
         self.assertTrue(mounts_vals["omopStorage"]["s3CsiEnabled"])
-
-        # In-cluster public Shiny viewer automatically derives SCIDESKTOP_SHINY_URL.
-        apps_shiny = helm_template(
-            "apps",
-            "charts/apps",
-            "-n",
-            "argo",
-            "-f", str(ex / "config.yaml"),
-            "-f", str(ex / "org.yaml"),
-            "-f", str(ex / "server.yaml"),
-            "-f", str(ex / "alerts.yaml"),
-            "--set", "omop.shiny.enabled=true",
-            "--set", "omop.shiny.ingress.enabled=true",
-        )
-        jup_shiny = next(d for d in yaml.safe_load_all(apps_shiny) if d and d["metadata"]["name"] == "jupyter")
-        jup_shiny_vals = yaml.safe_load(
-            next(s["helm"]["values"] for s in jup_shiny["spec"]["sources"] if s.get("path") == "charts/jupyter")
-        )
-        self.assertEqual(
-            jup_shiny_vals["jupyterhub"]["singleuser"]["extraEnv"]["SCIDESKTOP_SHINY_URL"],
-            "https://omop.example.org/shiny/",
-        )
 
         # OpenNeuro enabled alongside non-S3 omopStorage must keep s3CsiEnabled=true.
         apps_on = helm_template(

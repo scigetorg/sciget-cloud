@@ -182,12 +182,6 @@ class BackupTests(unittest.TestCase):
         self.backup('2026-02-01T160000Z', forget_after_days=14)
         self.assertEqual(versions(str(self.dest / 'alice')), ['2026-01-01T160000Z', '2026-02-01T160000Z'])
 
-    def test_an_empty_pool_forgets_nothing(self):
-        self.backup('2026-01-01T160000Z', forget_after_days=14)
-        self.image.unlink()
-        self.backup('2027-01-01T160000Z', forget_after_days=14)
-        self.assertEqual(note(self.version('2026-01-01T160000Z')), 'monday')
-
     def test_removed_homes_are_kept_forever_without_a_waiting_period(self):
         self.backup('2026-01-01T160000Z')
         self.image.unlink()
@@ -225,9 +219,11 @@ class BackupTests(unittest.TestCase):
     def test_empty_pool_with_prior_backups_fails_and_forgets_nothing(self):
         self.backup('2026-01-01T160000Z', forget_after_days=14)
         self.image.unlink()
-        failed = self.backup('2026-01-02T160000Z', forget_after_days=14)
-        self.assertEqual(failed, ['<empty-pool>'])
-        self.assertEqual(note(self.version('2026-01-01T160000Z')), 'monday')
+        for stamp in ('2026-01-02T160000Z', '2027-01-01T160000Z'):
+            with self.subTest(stamp=stamp):
+                failed = self.backup(stamp, forget_after_days=14)
+                self.assertEqual(failed, ['<empty-pool>'])
+                self.assertEqual(note(self.version('2026-01-01T160000Z')), 'monday')
 
     def test_idle_unchanged_home_skips_full_scan_and_preserves_versions(self):
         self.backup('2026-01-01T160000Z')
@@ -284,43 +280,33 @@ class BackupTests(unittest.TestCase):
         self.assertFalse((self.pool / 'alice' / backup_homes.RESTORE_MARKER).exists())
         self.assertEqual(note(self.image), 'monday')
 
-    def test_restore_sigterm_during_pre_restore_cleans_up_marker_and_temp(self):
+    def test_restore_interruption_during_pre_restore_cleans_up_marker_and_temp(self):
         self.backup('2026-01-01T160000Z')
         set_note(self.image, 'current-intact')
         real_run = backup_homes.run
 
-        def sigterm_on_pre_restore(argv, ok=(0,), timeout=backup_homes.CMD_TIMEOUT_SECONDS):
-            if argv[0] == 'cp' and '.pre-restore-' in argv[-1]:
-                raise SystemExit(143)
-            return real_run(argv, ok=ok, timeout=timeout)
+        for exc_type, exc in (
+            (SystemExit, SystemExit(143)),
+            (BackupError, BackupError('no space left on backup volume')),
+        ):
+            with self.subTest(exc_type=exc_type.__name__):
+                def interrupt_on_pre_restore(
+                    argv, ok=(0,), timeout=backup_homes.CMD_TIMEOUT_SECONDS, _exc=exc
+                ):
+                    if argv[0] == 'cp' and '.pre-restore-' in argv[-1]:
+                        raise _exc
+                    return real_run(argv, ok=ok, timeout=timeout)
 
-        with mock.patch('backup_homes.run', side_effect=sigterm_on_pre_restore):
-            with self.assertRaises(SystemExit) as ctx:
-                restore(str(self.pool), str(self.dest), 'alice', stamp='2026-01-02T000000Z')
-            self.assertEqual(ctx.exception.code, 143)
-        self.assertEqual(note(self.image), 'current-intact')
-        self.assertFalse((self.pool / 'alice' / backup_homes.RESTORE_MARKER).exists())
-        self.assertFalse(any(p.name.startswith(('pre-restore-', '.pre-restore-'))
-                             for p in (self.dest / 'alice').iterdir()))
-
-    def test_restore_failure_during_pre_restore_save_cleans_up_marker_and_temp(self):
-        self.backup('2026-01-01T160000Z')
-        set_note(self.image, 'current-intact')
-        real_run = backup_homes.run
-
-        def fail_on_pre_restore(argv, ok=(0,), timeout=backup_homes.CMD_TIMEOUT_SECONDS):
-            if argv[0] == 'cp' and '.pre-restore-' in argv[-1]:
-                raise BackupError('no space left on backup volume')
-            return real_run(argv, ok=ok, timeout=timeout)
-
-        with mock.patch('backup_homes.run', side_effect=fail_on_pre_restore):
-            with self.assertRaises(BackupError):
-                restore(str(self.pool), str(self.dest), 'alice', stamp='2026-01-02T000000Z')
-        # Original image is intact, marker is cleared, and no partial pre-restore dir remains.
-        self.assertEqual(note(self.image), 'current-intact')
-        self.assertFalse((self.pool / 'alice' / backup_homes.RESTORE_MARKER).exists())
-        self.assertFalse(any(p.name.startswith(('pre-restore-', '.pre-restore-'))
-                             for p in (self.dest / 'alice').iterdir()))
+                with mock.patch('backup_homes.run', side_effect=interrupt_on_pre_restore):
+                    with self.assertRaises(exc_type) as ctx:
+                        restore(str(self.pool), str(self.dest), 'alice', stamp='2026-01-02T000000Z')
+                    if exc_type is SystemExit:
+                        self.assertEqual(ctx.exception.code, 143)
+                # Original image is intact, marker is cleared, and no partial pre-restore dir remains.
+                self.assertEqual(note(self.image), 'current-intact')
+                self.assertFalse((self.pool / 'alice' / backup_homes.RESTORE_MARKER).exists())
+                self.assertFalse(any(p.name.startswith(('pre-restore-', '.pre-restore-'))
+                                     for p in (self.dest / 'alice').iterdir()))
 
     def test_concurrent_home_lock_rejects_overlapping_operations(self):
         self.backup('2026-01-01T160000Z')

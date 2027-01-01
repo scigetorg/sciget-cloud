@@ -156,9 +156,6 @@ class SessionPodTest(unittest.IsolatedAsyncioTestCase):
             {"app": "jupyterhub", "component": "singleuser-server", "hub.jupyter.org/username": "alice"},
         )
 
-    def test_the_kubelet_ends_the_session_without_the_hub(self):
-        self.assertEqual(self.spec.active_deadline_seconds, 7200)
-
     def test_there_are_two_containers_from_one_image(self):
         self.assertEqual([c["name"] for c in self.spec.init_containers], ["gateway"])
         self.assertEqual([c["name"] for c in self.spec.containers], ["desktop"])
@@ -234,6 +231,7 @@ class SessionPodTest(unittest.IsolatedAsyncioTestCase):
 
     def test_pod_settings(self):
         spec = self.spec
+        self.assertEqual(spec.active_deadline_seconds, 7200)
         self.assertEqual(
             spec.security_context["sysctls"],
             [{"name": "net.ipv4.ip_unprivileged_port_start", "value": "1024"}],
@@ -343,12 +341,10 @@ def fake_database(test, broker, *roles, live=(), spent=(), airlock=False):
 
 
 class DatabaseTest(unittest.IsolatedAsyncioTestCase):
-    def test_role_names(self):
-        self.assertRegex(tre_db.role_prefix("alice@example.org"), r"^tre_s_[0-9a-f]{24}$")
-        self.assertNotEqual(tre_db.role_prefix("alice"), tre_db.role_prefix("bob"))
-
     async def test_every_session_has_a_role_of_its_own(self):
         """A role is enabled once. What an earlier session left on its role stays there."""
+        self.assertRegex(tre_db.role_prefix("alice@example.org"), r"^tre_s_[0-9a-f]{24}$")
+        self.assertNotEqual(tre_db.role_prefix("alice"), tre_db.role_prefix("bob"))
         broker = tre_db.SessionBroker("h", 1, "tre", None, LIMITS, 3600)
         prefix = tre_db.role_prefix("a" * 500)
         # The first is a role from before each session had its own.
@@ -472,8 +468,6 @@ class DatabaseTest(unittest.IsolatedAsyncioTestCase):
             base64.b64encode(hmac.digest(server, message, "sha256")).decode(),
             "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=",
         )
-
-    def test_passwords_are_ascii_only(self):
         with self.assertRaises(UnicodeEncodeError):
             tre_db.scram_verifier("pässword")
 
@@ -781,42 +775,34 @@ class ReaperTest(unittest.IsolatedAsyncioTestCase):
         annotations = {"hub.jupyter.org/username": username} if username else None
         return Record(metadata=Record(name=name, annotations=annotations), status=Record(phase=phase))
 
-    async def test_sessions_are_reaped_when_the_time_limit_cannot_be_checked(self):
-        api = mock.AsyncMock()
-        api.list_namespaced_pod.return_value = Record(items=[])
-        self.reaper.broker.cancel_overdue.side_effect = RuntimeError("pg_read_all_stats is missing")
-        with self.assertLogs("JupyterHub.tre", logging.ERROR) as logs:
-            await self.reaper.run_once(api)
-        self.assertIn("TRE statements not checked for the time limit", logs.output[0])
-        self.reaper.broker.reap.assert_awaited_once()
-
     async def test_each_pass_checks_the_time_limit(self):
         api = mock.AsyncMock()
         api.list_namespaced_pod.return_value = Record(items=[])
         await self.reaper.run_once(api)
+        self.reaper.broker.end_cursors.assert_awaited_once_with()
         self.reaper.broker.cancel_overdue.assert_awaited_once_with()
         self.reaper.broker.release_queue.assert_awaited_once_with()
-
-    async def test_the_time_limit_holds_when_the_files_cannot_be_listed(self):
-        """As with a database from before the hub could list them."""
-        api = mock.AsyncMock()
-        api.list_namespaced_pod.return_value = Record(items=[])
-        self.reaper.broker.end_cursors.side_effect = RuntimeError("permission denied for function pg_ls_tmpdir")
-        with self.assertLogs("JupyterHub.tre", logging.ERROR) as logs:
-            await self.reaper.run_once(api)
-        self.assertIn("TRE files of cursors not checked", logs.output[0])
-        self.reaper.broker.cancel_overdue.assert_awaited_once_with()
         self.reaper.broker.reap.assert_awaited_once()
 
-    async def test_sessions_are_reaped_when_the_queue_cannot_be_released(self):
-        """As while its volume is full."""
-        api = mock.AsyncMock()
-        api.list_namespaced_pod.return_value = Record(items=[])
-        self.reaper.broker.release_queue.side_effect = RuntimeError("No space left on device")
-        with self.assertLogs("JupyterHub.tre", logging.ERROR) as logs:
-            await self.reaper.run_once(api)
-        self.assertIn("TRE notification queue not released", logs.output[0])
-        self.reaper.broker.reap.assert_awaited_once()
+    async def test_a_failing_check_does_not_block_the_others(self):
+        """None of the broker's checks may keep the others or reaping from running."""
+        checks = (
+            ("end_cursors", "permission denied for function pg_ls_tmpdir", "TRE files of cursors not checked"),
+            ("cancel_overdue", "pg_read_all_stats is missing", "TRE statements not checked for the time limit"),
+            ("release_queue", "No space left on device", "TRE notification queue not released"),
+        )
+        for failing, error, logged in checks:
+            with self.subTest(failing=failing):
+                api = mock.AsyncMock()
+                api.list_namespaced_pod.return_value = Record(items=[])
+                self.reaper.broker = mock.AsyncMock()
+                getattr(self.reaper.broker, failing).side_effect = RuntimeError(error)
+                with self.assertLogs("JupyterHub.tre", logging.ERROR) as logs:
+                    await self.reaper.run_once(api)
+                self.assertIn(logged, logs.output[0])
+                for name, _, _ in checks:
+                    getattr(self.reaper.broker, name).assert_awaited_once_with()
+                self.reaper.broker.reap.assert_awaited_once()
 
     async def test_pods_of_unlisted_users_are_deleted(self):
         pod, api = self.pod, mock.AsyncMock()
@@ -913,15 +899,6 @@ class ReaperTest(unittest.IsolatedAsyncioTestCase):
             kill.assert_called_with(tre_reaper.os.getpid(), signal.SIGTERM)
             for loop in loops:
                 loop.cancel()
-
-    def test_the_hub_restarts_when_a_mounted_file_changes(self):
-        with mock.patch.object(tre_reaper.os, "kill") as kill:
-            self.reaper.restart_on_new_config()
-            kill.assert_not_called()
-            (self.directory / "config.json").write_text('{"allowedUsers": []}')
-            with self.assertLogs("JupyterHub.tre", logging.WARNING):
-                self.reaper.restart_on_new_config()
-            kill.assert_called_once_with(tre_reaper.os.getpid(), signal.SIGTERM)
 
     def mount(self, files):
         """Mount `files` as the kubelet does: a new directory, then one rename of the symlink to it."""

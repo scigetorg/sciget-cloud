@@ -89,11 +89,30 @@ test("ignore unrelated failures and respect explicit logout across tabs", async 
   assert.deepEqual(sibling.redirects, []);
 });
 
+test("sanitize scheme-relative and backslash hash routes to root before redirect", async () => {
+  for (const hash of ["#//evil.example", "#/\\evil.example", "#https://evil.example/cohorts"]) {
+    const tab = browser(hash);
+    await tab.respond(me, 401);
+    assert.deepEqual(tab.redirects, [login]);
+    assert.equal(tab.storage.get("oauth_redirect_destination"), "/");
+  }
+});
+
 test("resolve only the ATLAS demo fallback, preserving the query and authorization", async () => {
   const endpoint = "/WebAPI/vocabulary/SYNPUF1K/search";
   const registered = "/WebAPI/vocabulary/TEST_CDM/search";
   const source = { sourceKey: "TEST_CDM", daimons: [{ daimonType: "Vocabulary" }] };
-  for (const sources of [[source], [], [source, source], [{...source, sourceKey: "../other"}]]) {
+  const cdmSource = { sourceKey: "TEST_CDM", daimons: [{ daimonType: "CDM" }] };
+  const cases = [
+    { sources: [source], expected: registered },
+    { sources: [cdmSource], expected: registered },
+    { sources: [], expected: endpoint },
+    { sources: [source, source], expected: endpoint },
+    { sources: [{ ...source, sourceKey: "../other" }], expected: endpoint },
+    { sources: [{ sourceKey: "TEST_CDM", daimons: [{ daimonType: "Results" }] }], expected: endpoint },
+    { sources: [{ sourceKey: "TEST_CDM", daimons: [] }], expected: endpoint },
+  ];
+  for (const { sources, expected } of cases) {
     const calls = [];
     const window = {
       addEventListener() {},
@@ -108,7 +127,7 @@ test("resolve only the ATLAS demo fallback, preserving the query and authorizati
       await window.fetch(endpoint, options);
       assert.equal(calls[0].path, "/WebAPI/source/sources");
       assert.equal(calls[0].options.headers, options.headers);
-      assert.equal(calls[1].path, sources.length === 1 && sources[0] === source ? registered : endpoint);
+      assert.equal(calls[1].path, expected);
       assert.equal(calls[1].options, options);
       calls.length = 0;
       await window.fetch(registered, options);

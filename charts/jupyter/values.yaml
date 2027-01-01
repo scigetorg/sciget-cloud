@@ -213,10 +213,10 @@ jupyterhub:
     userApprovalModuleSha256: "d0327c2a5a7b"
     # Kept in sync with sha256 of files/branding.py + files/branding/* (verified
     # by unit tests) so branding edits update the Hub Secret and roll the Hub.
-    brandingAssetsSha256: "4fd1ff0e97ed"
+    brandingAssetsSha256: "8aab3cd6fa41"
     # Kept in sync with sha256(files/pod_resize.py)[:12] (verified by unit
     # tests) so edits to pod_resize.py update the Hub Secret and roll the Hub.
-    podResizeModuleSha256: "08e77d48a578"
+    podResizeModuleSha256: "b0d98bbc3a6a"
     podResize:
       enabled: false
     orcidOAuth:
@@ -2326,8 +2326,12 @@ jupyterhub:
 
         c.KubeSpawner.modify_pod_hook = _nr_modify_pod_hook
     config:
-      # Preserve persistent homes when a Hub account is deleted.
-      KubeSpawner: { delete_pvc: false }
+      KubeSpawner:
+        # Preserve persistent homes when a Hub account is deleted.
+        delete_pvc: false
+        # Seconds a stopped session has to close its databases, queue and
+        # agents before it is killed. KubeSpawner's own default is 1.
+        delete_grace_period: 30
       JupyterHub: { authenticator_class: github, admin_access: false }
       # Fail closed by default; enable allow_all only via userApproval or explicit cluster override.
       Authenticator: { allow_all: false, allow_existing_users: true, auto_login: false }

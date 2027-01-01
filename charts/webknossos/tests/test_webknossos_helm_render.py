@@ -307,6 +307,36 @@ class WebknossosHelmRenderTest(unittest.TestCase):
         self.assertNotEqual(non_bool_proc.returncode, 0)
         self.assertIn("must be a boolean", non_bool_proc.stderr)
 
+    def test_pvcs_carry_argocd_prune_and_delete_protection(self):
+        docs = _helm_template(
+            [
+                *BASE_ARGS,
+                "--set",
+                "postgresBackup.enabled=true",
+            ]
+        )
+        pvcs = {
+            doc["metadata"]["name"]: doc
+            for doc in docs
+            if doc["kind"] == "PersistentVolumeClaim"
+        }
+        self.assertEqual(
+            set(pvcs.keys()),
+            {
+                "webknossos-binary-data",
+                "webknossos-postgres-data",
+                "webknossos-fossildb-data",
+                "webknossos-fossildb-backup",
+                "webknossos-postgres-backup",
+            },
+        )
+        for name, pvc in pvcs.items():
+            self.assertEqual(
+                pvc["metadata"].get("annotations", {}).get("argocd.argoproj.io/sync-options"),
+                "Prune=false,Delete=false",
+                msg=f"PVC {name} missing ArgoCD Prune/Delete protection",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 
+import jinja2
+
 WORKSHOP = Path(__file__).resolve().parents[1] / "examples/omop-vre/workshop"
 
 FAKE_DBT = '''#!{python}
@@ -125,7 +127,28 @@ class WorkshopTests(unittest.TestCase):
             sql = (WORKSHOP / f"models/{name}.sql").read_text()
             self.assertIn("synthea_csv(", sql)
             self.assertNotIn("/data/omop", sql)
-        self.assertIn("raise_compiler_error", (WORKSHOP / "macros/synthea_csv.sql").read_text())
+
+        class _CompilerError(Exception):
+            pass
+
+        def render_macro(filename, env):
+            class _Exceptions:
+                @staticmethod
+                def raise_compiler_error(msg):
+                    raise _CompilerError(msg)
+
+            jenv = jinja2.Environment()
+            jenv.globals["env_var"] = lambda var, default="": env.get(var, default)
+            jenv.globals["exceptions"] = _Exceptions()
+            src = (WORKSHOP / "macros/synthea_csv.sql").read_text() + "\n{{ synthea_csv(filename) }}"
+            return jenv.from_string(src).render(filename=filename).strip()
+
+        with self.assertRaisesRegex(_CompilerError, "SYNTHEA_CSV"):
+            render_macro("patients.csv", {})
+        self.assertEqual(
+            render_macro("patients.csv", {"SYNTHEA_CSV": "/tmp/o'brien"}),
+            "/tmp/o''brien/patients.csv",
+        )
 
 
 if __name__ == "__main__":

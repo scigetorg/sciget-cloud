@@ -641,14 +641,6 @@ class PostTest(PageTest):
         self.assertTrue(f'name="token" value="{good}"' in shown, "the form has the token of this login")
         self.assertTrue(re.fullmatch("[0-9a-f]{64}", good), "the token has the form of a hash")
 
-    def test_a_requester_gets_404_whatever_the_token(self):
-        """No page shows them a form of a reviewer, so they have no token to send."""
-        for path in (f"/reviews/{OF_BOB}", f"/views/{VIEW}/reject"):
-            for person in ("alice", "dave"):
-                form = {"token": "x"} | ({"word": "dates", "reason": REASON} if path.endswith("reject") else {})
-                self.assertEqual(self.ask("POST", path, person, form).code, 404, (path, person))
-        self.assertEqual(self.records.calls, [])
-
     def test_each_field_once_and_no_other_and_only_in_the_body(self):
         path, token = f"/views/{VIEW}/reject", ("token", self.token("bob"))
         word, reason = ("word", "dates"), ("reason", REASON)
@@ -706,10 +698,6 @@ class PostTest(PageTest):
         # A reason that is short enough can be longer than this in the encoding of a form. It is refused, and never cut.
         self.assert_refused(404, self.reject(reason="\u2028" * 2000), "three bytes for each character")
 
-    def test_what_a_route_does_comes_from_the_path_and_the_login(self):
-        self.assertEqual(self.reject(word="identifiers").code, 303)
-        self.assertEqual(self.records.calls, [("reject", VIEW, self.records.views[VIEW][0].page_sha256, "bob", "identifiers", REASON)])
-
     def test_the_reason_is_trimmed_and_then_measured(self):
         for reason, kept in (
             ("x" * 9, None), (" " * 20 + "x" * 9 + "\n\t ", None), ("", None), ("\r\n" * 20, None), ("x" * 2001, None), ("x" * 9 + "\0", None),
@@ -721,9 +709,10 @@ class PostTest(PageTest):
             with self.subTest(length=len(reason), kept=bool(kept)):
                 self.records.__init__()
                 self.open_view()
-                reply = self.reject(reason=reason)
+                reply = self.reject(word="identifiers", reason=reason)
                 self.assertEqual(reply.code, 303 if kept else 400)
-                self.assertEqual([call[-1] for call in self.records.calls], [kept] if kept else [])
+                expected = [("reject", VIEW, self.records.views[VIEW][0].page_sha256, "bob", "identifiers", kept)] if kept else []
+                self.assertEqual(self.records.calls, expected)
                 if not kept:
                     self.assertIn("Nothing was decided.", reply.body.decode())
                     self.assertIn(f"/views/{VIEW}/reject", Document(reply.body.decode()).forms())
@@ -811,7 +800,7 @@ class ViewTest(PageTest):
         self.open_view()
         found, person = self.records.views[VIEW]
         self.records.views[VIEW] = dataclasses.replace(found, page_sha256=b"x" * 32), person
-        for reply in (self.ask("GET", f"/views/{VIEW}"), self.reject()):
+        for reply in (self.ask("GET", f"/views/{VIEW}"), self.reject(), self.approve()):
             body = reply.body.decode()
             self.assertEqual((reply.code, list(Document(body).forms())), (409, [f"/reviews/{OF_ALICE}"]))
             self.assertNotIn("SELECT", body)
@@ -827,7 +816,7 @@ class ViewTest(PageTest):
     def test_a_bundle_that_does_not_fit_its_manifest_is_not_shown(self):
         self.open_view()
         self.records.fails["shown"] = store.Tampered()
-        for reply in (self.ask("GET", f"/views/{VIEW}"), self.reject()):
+        for reply in (self.ask("GET", f"/views/{VIEW}"), self.reject(), self.approve()):
             self.assertEqual(reply.code, 500)
             self.assertNotIn("SELECT", reply.body.decode())
         self.assertEqual(self.records.calls, [])
@@ -835,11 +824,12 @@ class ViewTest(PageTest):
 
     def test_a_view_that_carries_a_decision_has_no_form(self):
         self.open_view()
-        self.assertIn(f"/views/{VIEW}/reject", Document(self.ask("GET", f"/views/{VIEW}").body.decode()).forms())
+        self.assertEqual(list(Document(self.ask("GET", f"/views/{VIEW}").body.decode()).forms()), [f"/views/{VIEW}/approve", f"/views/{VIEW}/reject"])
         approved = store.Decision(VIEW, "bob", "approve", None, REASON, "2026-03-02T13:00:00+00:00")
         standing = self.records.standings[OF_ALICE]
         for state, window, view, forms in (
-            ("approved", True, VIEW, [f"/reviews/{OF_ALICE}"]), ("approved", True, VIEW_OF_CAROL, [f"/views/{VIEW}/reject"]), ("released", True, VIEW, [f"/reviews/{OF_ALICE}"]),
+            ("approved", True, VIEW, [f"/reviews/{OF_ALICE}"]), ("approved", True, VIEW_OF_CAROL, [f"/views/{VIEW}/reject"]),
+            ("released", True, VIEW, [f"/reviews/{OF_ALICE}"]), ("released", True, VIEW_OF_CAROL, [f"/views/{VIEW}/reject"]),
             ("released", False, VIEW_OF_CAROL, []), ("rejected", False, VIEW, []), ("withdrawn", False, VIEW_OF_CAROL, []), ("expired", False, VIEW_OF_CAROL, []), ("void", False, VIEW_OF_CAROL, []),
         ):  # fmt: skip
             self.records.standings[OF_ALICE] = dataclasses.replace(standing, state=state, may_withdraw=window, window_until="2026-03-09T12:00:00+00:00", decisions=(dataclasses.replace(approved, view=view),))
@@ -883,23 +873,25 @@ class ViewTest(PageTest):
                 self.assertNotRegex(rest, r"[0-9a-f]{16}|\d\d:\d\d|a\.csv|bytes|SHA|SELECT|Counts|generation|bob|carol", path)
 
     def test_an_answer_that_was_lost(self):
-        """Afterwards it is looked for with this view, and only what is on record counts."""
+        """Afterwards it is looked for with this view and verdict, and only what is on record counts."""
         lost = store.Unknown()
         lost.__cause__ = Error(leaks.MARKER)
-        for finds, status, state in ((True, 303, None), (False, 409, "did not take this decision")):
-            self.records.__init__()
-            self.open_view()
-            self.records.fails["reject"], self.records.finds = lost, finds
-            reply = self.reject()
-            self.assertEqual((reply.code, reply.headers.get("Location")), (status, f"/views/{VIEW}" if finds else None))
-            self.assertEqual([call[0] for call in self.records.calls], ["reject", "is_decided"])
-            self.assertEqual(self.records.calls[-1], ("is_decided", VIEW, "bob", "reject"))
-            if state:
-                self.assertIn(state, reply.body.decode())
-        self.records.fails["is_decided"] = lost
-        reply = self.reject()
-        self.assertEqual((reply.code, "Whether your decision is on record shows when you" in reply.body.decode()), (503, True))
-        leaks.without(self, self.log.getvalue() + reply.body.decode())
+        for verdict, act in (("reject", self.reject), ("approve", self.approve)):
+            with self.subTest(verdict=verdict):
+                for finds, status, state in ((True, 303, None), (False, 409, "did not take this decision")):
+                    self.records.__init__()
+                    self.open_view()
+                    self.records.fails[verdict], self.records.finds = lost, finds
+                    reply = act()
+                    self.assertEqual((reply.code, reply.headers.get("Location")), (status, f"/views/{VIEW}" if finds else None))
+                    self.assertEqual([call[0] for call in self.records.calls], [verdict, "is_decided"])
+                    self.assertEqual(self.records.calls[-1], ("is_decided", VIEW, "bob", verdict))
+                    if state:
+                        self.assertIn(state, reply.body.decode())
+                self.records.fails["is_decided"] = lost
+                reply = act()
+                self.assertEqual((reply.code, "Whether your decision is on record shows when you" in reply.body.decode()), (503, True))
+                leaks.without(self, self.log.getvalue() + reply.body.decode())
 
     def test_what_the_records_refuse(self):
         self.open_view()
@@ -936,33 +928,6 @@ class ReleaseTest(PageTest):
         reply = self.approve(reason=f" {REASON}\r\nSo be it.\n")
         self.assertEqual((reply.code, reply.headers["Location"]), (303, f"/views/{VIEW}"))
         self.assertEqual(self.records.calls, [("approve", VIEW, page_sha256, "bob", f"{REASON}\nSo be it.")])
-
-    def test_nobody_approves_their_own_export_or_with_the_view_of_somebody_else(self):
-        self.assertEqual(self.ask("POST", f"/reviews/{OF_BOB}").code, 404)
-        self.open_view("carol", OF_BOB)
-        for person, view in (("bob", VIEW_OF_CAROL), ("alice", VIEW_OF_CAROL), ("dave", VIEW_OF_CAROL), ("bob", UNKNOWN)):
-            self.assertEqual(self.ask("POST", f"/views/{view}/approve", person, {"reason": REASON}).code, 404, (person, view))
-        self.assertEqual(self.records.calls, [])
-
-    def test_a_view_of_another_version_of_the_page_approves_nothing(self):
-        self.open_view()
-        found, person = self.records.views[VIEW]
-        self.records.views[VIEW] = dataclasses.replace(found, page_sha256=b"x" * 32), person
-        reply = self.approve()
-        self.assertEqual((reply.code, list(Document(reply.body.decode()).forms())), (409, [f"/reviews/{OF_ALICE}"]))
-        self.records.fails["shown"] = store.Tampered()
-        self.assertEqual(self.approve().code, 500)
-        self.assertEqual(self.records.calls, [])
-
-    def test_the_forms_by_state(self):
-        self.open_view()
-        def forms():
-            return list(Document(self.ask("GET", f"/views/{VIEW}").body.decode()).forms())
-
-        self.assertEqual(forms(), [f"/views/{VIEW}/approve", f"/views/{VIEW}/reject"])
-        for state in ("approved", "released"):
-            self.records.approved(state)
-            self.assertEqual(forms(), [f"/views/{VIEW}/reject"])
 
     def test_a_requester_sees_the_files_while_the_window_is_open(self):
         def shown(person="alice"):
@@ -1077,20 +1042,6 @@ class ReleaseTest(PageTest):
         self.assertNotIn(CONTENT[-10:], reply.body)
         leaks.without(self, self.log.getvalue() + reply.body.decode())
 
-    def test_a_lost_reply_to_an_approval(self):
-        """It is looked for with its verdict: the same view can have been rejected in another window."""
-        lost = store.Unknown()
-        lost.__cause__ = Error(leaks.MARKER)
-        for finds, status in ((True, 303), (False, 409)):
-            self.records.__init__()
-            self.open_view()
-            self.records.fails["approve"], self.records.finds = lost, finds
-            self.assertEqual(self.approve().code, status)
-            self.assertEqual([call[0] for call in self.records.calls], ["approve", "is_decided"])
-            self.assertEqual(self.records.calls[-1], ("is_decided", VIEW, "bob", "approve"))
-        self.records.fails["is_decided"] = lost
-        self.assertEqual(self.approve().code, 503)
-
     def test_a_form_of_a_download_is_judged_like_any_other(self):
         self.records.approved()
         path = f"/exports/{OF_ALICE}/files/1"
@@ -1105,7 +1056,7 @@ class ReleaseTest(PageTest):
 class StoreTest(unittest.TestCase):
     """How the store tells the answers of the database apart. verify_airlock_page.py has the database itself."""
 
-    def asked(self, error=None, row=None):
+    def asked(self, error=None, row=None, call=lambda s: s.deliver(OF_ALICE, "alice", 1)):
         cursor = mock.MagicMock()
         cursor.fetchone.return_value = row
         cursor.execute.side_effect = error
@@ -1113,9 +1064,9 @@ class StoreTest(unittest.TestCase):
         connection.cursor.return_value.__enter__.return_value = cursor
         with mock.patch.object(store, "connect", return_value=connection):
             try:
-                return store.Store({}, "x").deliver(OF_ALICE, "alice", 1)
+                return call(store.Store({}, "x"))
             finally:
-                # The row comes with its commit. Before a later one, the delivery would not be on record yet.
+                # The row comes with its commit. Before a later one, the write would not be on record yet.
                 self.assertEqual(connection.mock_calls[0], mock.call.set_session(autocommit=True))
 
     def test_the_end_of_a_delivery(self):
@@ -1128,6 +1079,27 @@ class StoreTest(unittest.TestCase):
                               (psycopg2.errors.RaiseException(), store.Refused), (psycopg2.errors.UniqueViolation(), store.Refused)):  # fmt: skip
             with self.assertRaises(raised):
                 self.asked(error)
+
+    def test_writing_calls_map_database_errors(self):
+        view = store.View(VIEW, OF_ALICE, b"m" * 32, b"p" * 32)
+        gone = psycopg2.OperationalError()
+        gone.pgcode = "57P01"
+        for name, call, row, expected in (
+            ("open_view", lambda s: s.open_view(OF_ALICE, "bob", b"p" * 32), (VIEW,), VIEW),
+            ("approve", lambda s: s.approve(view, "bob", REASON), (None,), None),
+            ("reject", lambda s: s.reject(view, "bob", "dates", REASON), (None,), None),
+        ):
+            with self.subTest(call=name, case="ok"):
+                self.assertEqual(self.asked(row=row, call=call), expected)
+            for error, raised in (
+                (psycopg2.errors.RaiseException(), store.Refused),
+                (psycopg2.errors.UniqueViolation(), store.Refused),
+                (psycopg2.OperationalError(), store.Unknown),
+                (gone, store.Unknown),
+                (Error(), store.Unknown),
+            ):
+                with self.subTest(call=name, error=type(error).__name__, pgcode=error.pgcode), self.assertRaises(raised):
+                    self.asked(error=error, call=call)
 
     def test_only_a_name_of_the_records_goes_into_a_header(self):
         for name in ('a".csv', "a.csv\r\nX: x", "a.csv\n", "../a.csv", "A.csv", "a.html", "\u00fc.csv", "", "a" * 65 + ".csv"):

@@ -89,6 +89,22 @@ class SpawnFormTests(unittest.IsolatedAsyncioTestCase):
         self.spawner.profile_list = lambda spawner: []
         self.assertEqual(await self.spawner.get_options_form(), '<form>profile choices</form>')
 
+    async def test_async_callable_profile_list_resolves_for_auto_start_and_chooser(self):
+        async def single_profile(spawner):
+            return [{'display_name': 'Default Environment'}]
+
+        async def multiple_profiles(spawner):
+            return [
+                {'display_name': 'Default Environment'},
+                {'display_name': 'GPU Environment'},
+            ]
+
+        self.spawner.profile_list = single_profile
+        self.assertEqual(await self.spawner.get_options_form(), '')
+
+        self.spawner.profile_list = multiple_profiles
+        self.assertEqual(await self.spawner.get_options_form(), '<form>profile choices</form>')
+
 
 if __name__ == '__main__':
     unittest.main()

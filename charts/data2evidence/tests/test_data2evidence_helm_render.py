@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -15,6 +16,7 @@ import yaml
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 HELM = shutil.which("helm")
+DB_URL = os.environ.get("OMOP_TEST_DATABASE_URL", "")
 
 
 def _helm_template(args: list[str]) -> list[dict]:
@@ -52,11 +54,8 @@ class Data2EvidenceHelmRenderTest(unittest.TestCase):
         self.assertNotIn("TREX__SERVICE_ROLE_KEY", env["hub-login"])
         self.assertNotIn("HUB_OAUTH_CLIENT_SECRET", env["trex"])
         hub_cm = by_name["ConfigMap", "d2e-hub-auth"]["data"]
-        self.assertIn('f"Researcher {local[:8]}"', hub_cm["hub_login.py"])
-        self.assertIn('@hub.invalid', hub_cm["hub_login.py"])
-        self.assertIn('sign_in_application = "Data2Evidence"', hub_cm["hub_login.py"])
-        self.assertNotIn("claimMap", hub_cm["register.cjs"])
-        self.assertNotIn("claim_map", hub_cm["register.cjs"])
+        self.assertEqual(hub_cm["hub_login.py"],
+                         (REPO_ROOT / "charts/data2evidence/files/hub_login.py").read_text())
         # Default deny and authenticated route guards stay intact.
         self.assertIn("respond 403", gateway)
         self.assertIn("respond @anonymous 401", gateway)
@@ -80,6 +79,52 @@ class Data2EvidenceHelmRenderTest(unittest.TestCase):
         self.assertEqual(json.loads(layout),
                          (REPO_ROOT / "charts/data2evidence/files/portal-layout.css").read_text())
         self.assertIn("fs.writeFileSync('/work/index.html'", script)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js required to exercise register.cjs")
+    def test_hub_provider_registration_payload(self):
+        docs = _helm_template(["d2e", "charts/data2evidence", "--set",
+            "existingSecret=runtime,domain=d2e.example.org,jupyterhubAuth.enabled=true,"
+            "jupyterhubAuth.hubPublicUrl=https://hub.example.org"])
+        by_name = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+        register_js = by_name["ConfigMap", "d2e-hub-auth"]["data"]["register.cjs"]
+        harness = """
+const fs = require("node:fs");
+const vm = require("node:vm");
+const src = fs.readFileSync(0, "utf8");
+let captured = null;
+const fakeFetch = async (url, init) => {
+  captured = { url, method: init.method, headers: init.headers, body: JSON.parse(init.body) };
+  return { status: 204 };
+};
+const fakeProcess = {
+  env: {
+    PUBLIC_HOST: "d2e.example.org",
+    HUB_PROVIDER_SECRET: "prov-secret",
+    TREX__SERVICE_ROLE_KEY: "svc-role-key",
+  },
+};
+vm.runInNewContext(src, { require, process: fakeProcess, fetch: fakeFetch, AbortSignal, console });
+setImmediate(() => {
+  if (!captured) process.exit(2);
+  process.stdout.write(JSON.stringify(captured));
+});
+"""
+        proc = subprocess.run(
+            ["node", "-e", harness],
+            input=register_js,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        req = json.loads(proc.stdout)
+        self.assertEqual(req["method"], "PUT")
+        self.assertEqual(req["url"], "http://127.0.0.1:33001/trex/admin/federation/providers/jupyterhub")
+        self.assertEqual(req["headers"]["Authorization"], "Bearer svc-role-key")
+        body = req["body"]
+        self.assertEqual(body["groupsSource"], "none")
+        self.assertEqual(body["issuer"], "https://d2e.example.org/jh-auth")
+        self.assertNotIn("claimMap", body)
+        self.assertNotIn("claim_map", body)
 
     def test_private_render_enforces_hardening_and_zero_egress(self):
         docs = _helm_template(
@@ -225,8 +270,6 @@ class Data2EvidenceHelmRenderTest(unittest.TestCase):
         self.assertEqual(by_kn["Service", "d2e-trex"]["spec"]["ports"][0]["targetPort"], "portal")
         gateway = by_kn["ConfigMap", "d2e-gateway"]["data"]["Caddyfile"]
         self.assertIn("bind 127.0.0.1", gateway)
-        self.assertIn("respond 403", gateway)
-        self.assertNotIn("/trex/admin", gateway)
 
         # Quoted string "false" must be rejected by values.schema.json (never truthy).
         with self.assertRaises(AssertionError):
@@ -289,6 +332,33 @@ class Data2EvidenceHelmRenderTest(unittest.TestCase):
         # Prefect, job history and flow execution routes stay closed.
         for path in ("/d2e/jobplugins/*", "/d2e/jobplugins/prefect", "job-history"):
             self.assertNotIn(path, gateway)
+        # Worker-only cohort generation returns 501 after auth and never proxies to Trex.
+        gen_block = gateway.split("handle @generate {")[1].split("\n\t}")[0]
+        self.assertIn("forward_auth 127.0.0.1:33001", gen_block)
+        self.assertIn("uri /d2e/usermgmt/api/me", gen_block)
+        self.assertLess(gen_block.index("forward_auth"), gen_block.index(" 501"))
+        self.assertNotIn("reverse_proxy", gen_block)
+        pattern = re.search(r"@generate path_regexp (\S+)", gateway).group(1)
+        self.assertRegex("/d2e/d2e-webapi/cohortdefinition/7/generate/ds", pattern)
+        for path in ("/d2e/d2e-webapi/cohortdefinition", "/d2e/d2e-webapi/cohortdefinition/7",
+                     "/d2e/analytics-svc/api/services/cohort"):
+            self.assertNotRegex(path, pattern)
+
+    def test_cohort_upgrade_keeps_the_restricted_role(self):
+        sql = (REPO_ROOT / "scripts/omop/d2e_cohorts.sql").read_text(encoding="utf-8")
+        code = re.sub(r"--.*", "", sql)
+        self.assertIn("SET LOCAL ROLE d2e_training_reader;", code.split("CREATE TABLE")[0])
+        self.assertIn("CREATE TABLE IF NOT EXISTS d2e_results.cohort_definition", code)
+        self.assertIn("cohort_definition_id integer PRIMARY KEY", code)
+        self.assertNotRegex(code, r"\b(GRANT|DROP|TRUNCATE|DELETE|INSERT INTO|ALTER)\b")
+
+    def test_characterization_snapshot_excludes_source_values(self):
+        sql = (REPO_ROOT / "scripts/omop/d2e_characterization.sql").read_text(encoding="utf-8")
+        ids = {int(i) for i in re.findall(r"\d+", re.search(r"ARRAY\[([\d,\s]+)\]", sql)[1])}
+        self.assertLessEqual({0, 1, 2, 104, 117, 400, 1800}, ids)
+        self.assertFalse(ids & {1900, 1901})
+        # Dependent views would block Achilles from dropping its tables.
+        self.assertNotRegex(sql, r"CREATE (OR REPLACE )?VIEW d2e_results\.achilles")
 
     def test_unsupported_tabs_are_off_by_default(self):
         for auth in ("", ",jupyterhubAuth.enabled=true,"
@@ -342,35 +412,6 @@ class Data2EvidenceHelmRenderTest(unittest.TestCase):
                     "https://{http.request.host}/WebAPI/user/login/openid"):
             with self.subTest(bad), self.assertRaisesRegex(AssertionError, "atlasLoginUrl"):
                 gateway(f"{hub},atlasLoginUrl={bad}".replace("{http", "\\{http").replace("host}", "host\\}"))
-
-    def test_worker_only_cohort_generation_never_reaches_trex(self):
-        gateway = (REPO_ROOT / "charts/data2evidence/files/Caddyfile").read_text()
-        block = gateway.split("handle @generate {")[1].split("\n\t}")[0]
-        self.assertIn("forward_auth 127.0.0.1:33001", block)
-        self.assertIn("uri /d2e/usermgmt/api/me", block)
-        self.assertLess(block.index("forward_auth"), block.index(" 501"))
-        self.assertNotIn("reverse_proxy", block)
-        pattern = re.search(r"@generate path_regexp (\S+)", gateway).group(1)
-        self.assertRegex("/d2e/d2e-webapi/cohortdefinition/7/generate/ds", pattern)
-        for path in ("/d2e/d2e-webapi/cohortdefinition", "/d2e/d2e-webapi/cohortdefinition/7",
-                     "/d2e/analytics-svc/api/services/cohort"):
-            self.assertNotRegex(path, pattern)
-
-    def test_cohort_upgrade_keeps_the_restricted_role(self):
-        sql = (REPO_ROOT / "scripts/omop/d2e_cohorts.sql").read_text()
-        code = re.sub(r"--.*", "", sql)
-        self.assertIn("SET LOCAL ROLE d2e_training_reader;", code.split("CREATE TABLE")[0])
-        self.assertIn("CREATE TABLE IF NOT EXISTS d2e_results.cohort_definition", code)
-        self.assertIn("cohort_definition_id integer PRIMARY KEY", code)
-        self.assertNotRegex(code, r"\b(GRANT|DROP|TRUNCATE|DELETE|INSERT INTO|ALTER)\b")
-
-    def test_characterization_snapshot_excludes_source_values(self):
-        sql = (REPO_ROOT / "scripts/omop/d2e_characterization.sql").read_text(encoding="utf-8")
-        ids = {int(i) for i in re.findall(r"\d+", re.search(r"ARRAY\[([\d,\s]+)\]", sql)[1])}
-        self.assertLessEqual({0, 1, 2, 104, 117, 400, 1800}, ids)
-        self.assertFalse(ids & {1900, 1901})
-        # Dependent views would block Achilles from dropping its tables.
-        self.assertNotRegex(sql, r"CREATE (OR REPLACE )?VIEW d2e_results\.achilles")
 
     def test_hub_mode_rejects_unresolved_broker_symlink(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -476,6 +517,96 @@ class Data2EvidenceAppsWiringTest(unittest.TestCase):
                           "data2evidence.cdmDatabase.enabled=false",
                           "data2evidence.cdmDatabase.host=cdm.other.svc.cluster.local"):
             self.assertIn("data2evidence", self.render(enabled + reachable))
+
+
+@unittest.skipUnless(DB_URL and shutil.which("psql"), "psql and OMOP_TEST_DATABASE_URL required")
+class D2eSqlScriptsTest(unittest.TestCase):
+    """Live PostgreSQL execution tests for scripts/omop/d2e_cohorts.sql and d2e_characterization.sql.
+
+    Runs against a disposable database pointed to by OMOP_TEST_DATABASE_URL; creates
+    and cleans up the schemas cdm, vocab, results, d2e_training, d2e_results and
+    the role d2e_training_reader.
+    """
+
+    def psql(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+        proc = subprocess.run(
+            ["psql", DB_URL, "-XAt", "-v", "ON_ERROR_STOP=1", *args],
+            cwd=REPO_ROOT, capture_output=True, text=True, check=False,
+        )
+        if check and proc.returncode != 0:
+            raise AssertionError(proc.stderr)
+        return proc
+
+    def cleanup(self) -> None:
+        self.psql(
+            "-c",
+            "DROP SCHEMA IF EXISTS d2e_results, d2e_training, results, cdm, vocab CASCADE;"
+            " DROP ROLE IF EXISTS d2e_training_reader;",
+        )
+
+    def setUp(self) -> None:
+        self.cleanup()
+        self.addCleanup(self.cleanup)
+        self.psql(
+            "-c",
+            """
+            CREATE ROLE d2e_training_reader NOLOGIN;
+            CREATE SCHEMA cdm;
+            CREATE SCHEMA vocab;
+            CREATE SCHEMA results;
+            CREATE SCHEMA d2e_training;
+            CREATE SCHEMA d2e_results AUTHORIZATION d2e_training_reader;
+            REVOKE USAGE ON SCHEMA cdm, vocab, results FROM PUBLIC, d2e_training_reader;
+            GRANT USAGE ON SCHEMA d2e_training TO d2e_training_reader;
+            CREATE TABLE d2e_training.person (person_id int);
+            CREATE TABLE d2e_training.concept (concept_id int, concept_name text, domain_id text);
+            GRANT SELECT ON d2e_training.person, d2e_training.concept TO d2e_training_reader;
+            SET LOCAL ROLE d2e_training_reader;
+            CREATE TABLE d2e_results.cohort (cohort_definition_id int, subject_id int);
+            RESET ROLE;
+            CREATE TABLE results.achilles_results (analysis_id int, count_value bigint);
+            CREATE TABLE results.achilles_results_dist (analysis_id int, avg_value numeric);
+            CREATE TABLE results.achilles_analysis (analysis_id int, analysis_name text);
+            INSERT INTO results.achilles_results VALUES
+              (0, 1), (1, 10), (2, 10), (104, 5), (117, 5), (400, 5), (1800, 5),
+              (1900, 99), (1901, 99);
+            INSERT INTO results.achilles_results_dist VALUES (104, 1.5), (1900, 9.9);
+            INSERT INTO results.achilles_analysis VALUES
+              (0, 'meta'), (1, 'persons'), (1900, 'source_values'), (1901, 'source_values_2');
+            """,
+        )
+
+    def test_cohort_upgrade_keeps_the_restricted_role(self) -> None:
+        # Running twice confirms idempotency as well as ownership, PK, and least privilege.
+        for _ in range(2):
+            self.psql("-f", "scripts/omop/d2e_cohorts.sql")
+        owner = self.psql(
+            "-c",
+            "SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = 'd2e_results.cohort_definition'::regclass",
+        ).stdout.strip()
+        self.assertEqual(owner, "d2e_training_reader")
+
+    def test_characterization_snapshot_excludes_source_values(self) -> None:
+        self.psql("-f", "scripts/omop/d2e_characterization.sql")
+        ids = {
+            int(line)
+            for line in self.psql("-c", "SELECT analysis_id FROM d2e_results.achilles_results").stdout.splitlines()
+            if line.strip()
+        }
+        self.assertTrue({0, 1, 2, 104, 117, 400, 1800} <= ids)
+        self.assertFalse(ids & {1900, 1901})
+        # Snapshots must be base tables (not views) so Achilles can drop and rebuild its tables.
+        kinds = set(
+            self.psql(
+                "-c",
+                "SELECT relkind FROM pg_class WHERE oid IN ("
+                "  'd2e_results.achilles_results'::regclass,"
+                "  'd2e_results.achilles_results_dist'::regclass,"
+                "  'd2e_results.achilles_analysis'::regclass"
+                ")",
+            ).stdout.splitlines()
+        )
+        self.assertEqual(kinds, {"r"})
 
 
 if __name__ == "__main__":

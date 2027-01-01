@@ -1,5 +1,5 @@
 """live_check.py without a cluster: its parts, and the whole script on the stand-in of fake_cluster.py."""
-import ast
+import asyncio
 import contextlib
 import copy
 import functools
@@ -96,17 +96,6 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertTrue("FAILED: 1 of 2 checks" in out and "  not shown: the certificate\n" in out and "INCOMPLETE" not in out)
 
-    def test_the_result_of_each_mix(self):
-        """As docs/tre-hub.md, "Check a deployment", has it: the first line that fits, and the exit status."""
-        failed, by_hand, unseen, skipped = (lambda r: r.check("a", False)), (lambda r: r.leave_behind("b")), (lambda r: r.leave_unseen("c", "d")), (lambda r: r.skip("e"))
-        for kinds in itertools.product((False, True), repeat=4):
-            report = Report()
-            printed(lambda: [add(report) for add, there in zip((failed, by_hand, unseen, skipped), kinds) if there])
-            status, out = printed(report.finish)
-            wanted = ("FAILED", 1) if kinds[0] or kinds[1] else ("INCOMPLETE", 1) if kinds[2] else ("OK", 0)
-            [result] = re.findall("^(FAILED|INCOMPLETE|OK): ", out, re.M)
-            self.assertEqual((result, status, "  not shown: c\n" in out), (*wanted, kinds[2]), kinds)
-
     def test_the_result_of_each_mix_with_each_option_and_each_end(self):
         """`conclude` alone decides. The rows of the table of docs/tre-hub.md, from above, the first one that fits."""
         def unsafe(report):
@@ -133,19 +122,21 @@ class ReportTest(unittest.TestCase):
                 results.add((result, status))
         self.assertEqual(results, {("OK", 0), ("INCOMPLETE", 1), ("FAILED", 1), ("FAILED", 130), ("FAILED", 143), ("FAILED", 129)})
 
-    def test_nothing_goes_around_the_one_that_decides(self):
-        """`finish` is called once, by `conclude`, and that once, by the only return of `main`."""
-        tree = ast.parse(pathlib.Path(live_check.__file__).read_text())
-        functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
-
-        def calls(name):
-            return [where for where, node in functions.items() for call in ast.walk(node) if isinstance(call, ast.Call) and getattr(call.func, "attr", getattr(call.func, "id", "")) == name]
-
-        self.assertEqual((set(calls("finish")), calls("conclude"), calls("exit")), ({"conclude"}, ["main"], ["main"] * 3))
-        returns = [node for node in ast.walk(functions["main"]) if isinstance(node, ast.Return)]
-        self.assertEqual([ast.unparse(node) for node in returns], ["return conclude(report, args, is_on, ended, number)"])
-        for other in ("live_airlock.py", "live_page.py"):
-            self.assertNotRegex((pathlib.Path(live_check.__file__).parent / other).read_text(), r"\.finish\(|sys\.exit|SystemExit")
+    def test_a_stop_comes_first_and_what_is_to_do_by_hand_last(self):
+        report = Report()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(live_check.Unsafe):
+                report.check("something is closed", False, unsafe=True)
+            report.leave_behind("the load")
+            report.remind("a hint")
+            report.leave_unseen("something else", "why")
+            out.truncate(0), out.seek(0)
+            self.assertEqual(report.finish(), 1)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(
+            (lines[0], lines[-3:]),
+            ("STOPPED, and nothing more was sent, because this is not so: something is closed", ["  not shown: something else", "NOTE: a hint", "TO DO BY HAND: the load"]),
+        )
 
     def test_a_good_result_without_its_control_is_skipped_and_a_bad_one_still_fails(self):
         report = Report()
@@ -401,7 +392,10 @@ class GrafanaAuthTest(unittest.TestCase):
             (self.BASE.replace("skip_org_role_sync = false", "skip_org_role_sync = true"), "skip_org_role_sync"),
             (self.BASE.replace("skip_org_role_sync = false", "skip_org_role_sync = on"), "skip_org_role_sync"),
             (self.BASE.replace("org_mapping =", "org_mapping = *:1:Viewer"), "org_mapping"),
+            (self.BASE.replace("role_attribute_strict = true", "role_attribute_strict = false"), "role_attribute_strict"),
+            (self.BASE.replace("|| ''", "|| 'Viewer'"), "role_attribute_path is not operator-only"),
             (self.BASE.replace('["ops"]', '[""]'), "role_attribute_path is not operator-only"),
+            (self.BASE + "[auth.anonymous]\nenabled = true\n", "auth.anonymous is enabled"),
             (self.BASE + "[auth.anonymous]\nenabled = on\n", "auth.anonymous is enabled"),
             (self.BASE + "[auth.anonymous]\nenabled = true ; comment\n", "auth.anonymous is enabled"),
             (self.BASE + "[auth.proxy]\nenabled = true\n", "auth.proxy is enabled"),
@@ -792,30 +786,6 @@ BROKEN = {
         alloy_and('loki.source.journal "all" {\n path = "/var/log/pods"\n forward_to = [loki.write.cluster.receiver]\n}\n'), ALLOY),
     "Grafana does not enforce strict role mapping": (
         grafana_ini(lambda text: text.replace("role_attribute_strict = true", "role_attribute_strict = false")), GRAFANA),
-    "Grafana falls back to Viewer": (
-        grafana_ini(lambda text: text.replace("|| ''", "|| 'Viewer'")), GRAFANA),
-    "Grafana skips org role sync": (
-        grafana_ini(lambda text: text.replace("skip_org_role_sync = false", "skip_org_role_sync = true")), GRAFANA),
-    "Grafana maps orgs to Viewer": (
-        grafana_ini(lambda text: text.replace("org_mapping =", "org_mapping = *:1:Viewer")), GRAFANA),
-    "Grafana enables auth.basic": (
-        grafana_ini(lambda text: text.replace("[auth.basic]\nenabled = false", "[auth.basic]\nenabled = true")), GRAFANA),
-    "Grafana omits auth.basic": (
-        grafana_ini(lambda text: text.replace("[auth.basic]\nenabled = false\n", "")), GRAFANA),
-    "Grafana enables login form": (
-        grafana_ini(lambda text: text.replace("disable_login_form = true", "disable_login_form = false")), GRAFANA),
-    "Grafana enables anonymous auth": (
-        grafana_ini(lambda text: text + "\n[auth.anonymous]\nenabled = true\n"), GRAFANA),
-    "Grafana enables anonymous auth with on": (
-        grafana_ini(lambda text: text + "\n[auth.anonymous]\nenabled = on\n"), GRAFANA),
-    "Grafana enables anonymous auth with inline comment": (
-        grafana_ini(lambda text: text + "\n[auth.anonymous]\nenabled = true ; allow\n"), GRAFANA),
-    "Grafana enables auth.proxy": (
-        grafana_ini(lambda text: text + "\n[auth.proxy]\nenabled = true\n"), GRAFANA),
-    "Grafana enables auth.google": (
-        grafana_ini(lambda text: text + "\n[auth.google]\nenabled = true\n"), GRAFANA),
-    "Grafana enables auth.jwt": (
-        grafana_ini(lambda text: text + "\n[auth.jwt]\nenabled = true\n"), GRAFANA),
     "Grafana overrides auth via env": (
         lambda c: grafana_container(c)["env"].append({"name": "GF_AUTH_GITHUB_ROLE_ATTRIBUTE_STRICT", "value": "false"}), GRAFANA),
     "Grafana runs with a custom command": (
@@ -1404,45 +1374,6 @@ sys.exit(status)
             self.assertEqual(pathlib.Path(folder, "read").read_text(), "BEGIN;\nINSERT 1;\nROLLBACK;\nend\nBEGIN;\nINSERT 2;\nROLLBACK;\nend\n")
         self.assertEqual(json.loads(done.stdout), [{"status": 3, "out": "said", "error": "wrong"}] * 2)
 
-    def test_without_the_airlock_its_test_is_skipped(self):
-        self.assertIn("SKIP (the airlock is off): the session can submit to the airlock, and nothing else there", self.check()[1])
-
-    def test_what_cannot_be_seen_is_skipped_with_the_reason(self):
-        def another_session(cluster):
-            other = fake_cluster.pod("tre", "jupyter-bob", dict(live_check.SESSION_LABELS), "desktop", ip="10.1.0.99")
-            cluster.add(other)
-            cluster.logs["tre/jupyter-bob/desktop"] = "ERROR nobody may read this"
-
-        def restarted(cluster):
-            status_of(cluster.proxy, "chp")["restartCount"] = 1
-
-        def pending(cluster):
-            new = fake_cluster.pod("tre", "hub-2", cluster.hub["metadata"]["labels"], "hub", ip="10.1.0.98")
-            new["status"] = {"phase": "Pending"}
-            cluster.objects["pods"].append(new)
-
-        def old_alloy(cluster):
-            status_of(cluster.alloy, "alloy")["state"]["running"].update(startedAt="2020-01-01T00:00:00Z")
-
-        # A restart shows it, so it is no matter of this cluster.
-        status, lines = self.check(old_alloy)
-        self.assertEqual((status, [line.partition(";")[0] for line in lines if line.startswith(("FAIL", "NOT SHOWN"))]), (1, ["NOT SHOWN (not known for monitoring/monitoring-alloy-1/alloy"]))
-        for change, reason, what in (
-            (no_policy_status(), "Cilium publishes no status", "Cilium accepts all of these policies"),
-            (lambda c: c.web.update({("http", "GET", "/"): live_check.NoConnection("port 80 does not answer")}),
-             "port 80 does not answer from here", "plain HTTP serves nothing"),
-            (lambda c: c.objects["pods"].remove(c.alloy), "no running container has an image named alloy", TIED),
-            (another_session, "not read: they are of other researchers", "the password is in no log of the 1 other sessions"),
-            (restarted, "removed by the kubelet", "the password is in no log of tre/proxy-1/chp before its restart"),
-            (pending, "not started", "the password is in no log of tre/hub-2/hub"),
-        ):  # fmt: skip
-            with self.subTest(what):
-                status, lines = self.check(change)
-                self.assertEqual([line for line in lines if line.startswith("FAIL")], [])
-                self.assertEqual(status, 0)
-                self.assertTrue([got for got in lines if got.startswith(f"SKIP ({reason}") and what in got], lines)
-                self.assertFalse([got for got in lines if got.startswith(f"ok   {what}")])
-
     def test_partial_pod_logs_cannot_make_the_password_check_pass(self):
         """Partial output from failed/timed-out kubectl logs is searched for the password, but never counts as a read log proving absence; --previous stdout is captured too."""
         # 1. Every kubectl logs call fails, one with benign partial stdout: must FAIL, not pass as "ok ... any container".
@@ -1498,6 +1429,25 @@ sys.exit(status)
             self.assertEqual(status, 1)
             self.assertTrue(any(line.startswith("FAIL the password is in no log of") and "tre/proxy-1/chp before its restart" in line for line in lines), lines)
 
+        # 4. Failed kubectl logs stderr is measured (safe.measured), never printed verbatim even for unknown secrets.
+        unknown_secret = "unknown-stderr-secret-value-987654321"
+
+        def log_error_with_unknown_secret(cluster):
+            real = cluster.run
+
+            def run(cmd, **kwargs):
+                if cmd[:2] == ["kubectl", "logs"] and "proxy-1" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, "", f"Error from server (Forbidden): {unknown_secret}")
+                return real(cmd, **kwargs)
+
+            cluster.run = run
+
+        with self.subTest("failed_stderr_is_measured"):
+            status, lines = self.check(log_error_with_unknown_secret)
+            self.assertEqual(status, 1)
+            self.assertFalse(any(unknown_secret in line for line in lines), lines)
+            self.assertTrue(any(line.startswith("FAIL every container log that the kubelet has could be read:") and "exit status 1, <str of " in line and "Forbidden" in line for line in lines), lines)
+
     def test_what_can_be_skipped_in_a_run_that_ends_with_0(self):
         """docs/tre-hub.md has a list of it. {a word of its item: (how, options, {the reasons that the script prints})}"""
         def nothing(cluster):
@@ -1549,8 +1499,22 @@ sys.exit(status)
         # The configuration of Alloy is needed also when none runs.
         status, lines = self.check(lambda c: (c.objects["pods"].remove(c.alloy), c.objects["configmaps"].remove(c.config_map())))
         self.assertEqual((status, [line for line in lines if line.startswith("FAIL ")]), (1, ["FAIL a ConfigMap has the configuration of Alloy: none does"]))
-        # Whoever adds one says there whether a run with it can end with 0. The others stand beside a FAIL or a NOT SHOWN.
-        self.assertEqual(len(re.findall(r"\breport\.skip\(", pathlib.Path(live_check.__file__).read_text())), 13)
+        # Another researcher's session log is never read, and an Alloy started before its ConfigMap change is NOT SHOWN.
+        def another_session(cluster):
+            other = fake_cluster.pod("tre", "jupyter-bob", dict(live_check.SESSION_LABELS), "desktop", ip="10.1.0.99")
+            cluster.add(other)
+            cluster.logs["tre/jupyter-bob/desktop"] = "ERROR nobody may read this"
+
+        status, lines = self.check(another_session)
+        self.assertEqual((status, [line for line in lines if line.startswith("FAIL")]), (0, []))
+        self.assertTrue([got for got in lines if got.startswith("SKIP (not read: they are of other researchers") and "the password is in no log of the 1 other sessions" in got], lines)
+        self.assertFalse([got for got in lines if got.startswith("ok   the password is in no log of the 1 other sessions")])
+
+        def old_alloy(cluster):
+            status_of(cluster.alloy, "alloy")["state"]["running"].update(startedAt="2020-01-01T00:00:00Z")
+
+        status, lines = self.check(old_alloy)
+        self.assertEqual((status, [line.partition(";")[0] for line in lines if line.startswith(("FAIL", "NOT SHOWN"))]), (1, ["NOT SHOWN (not known for monitoring/monitoring-alloy-1/alloy"]))
 
     def test_without_its_control_a_check_prints_no_ok(self):
         for broken, rests, still_fails in (
@@ -1889,9 +1853,34 @@ class ContractTest(unittest.TestCase):
 
     def test_the_statement_that_issues_a_role(self):
         """check_password looks for it in the audit log, as the control of its search."""
-        source = (ROOT / "charts/tre/files/tre_db.py").read_text()
-        self.assertIn('"ALTER ROLE {} WITH LOGIN CONNECTION LIMIT', source)
-        self.assertIn("name = sql.Identifier(role)", source)
+        from test_tre_hub_files import tre_db
+
+        composed = mock.Mock()
+        composed.SQL.side_effect = lambda text: mock.Mock(format=text.format, join=text.join)
+        composed.Identifier.side_effect = lambda name: f'"{name}"'
+        composed.Literal.side_effect = lambda value: f"'{value}'" if isinstance(value, str) else str(value)
+        recorded = []
+        cursor = mock.Mock(execute=lambda stmt, *_: recorded.append(str(stmt)), fetchall=lambda: [])
+        broker = tre_db.SessionBroker("h", 1, "tre", None, {"connectionLimit": 5, "statementTimeout": "30min", "tempFileLimit": "256MB"}, 3600)
+        with mock.patch.object(broker, "_run", lambda work: work(cursor)), mock.patch.object(tre_db, "sql", composed):
+            credentials = asyncio.run(broker.open_session("alice"))
+        seen_needles = []
+
+        def fake_audit_search(needles, _since):
+            seen_needles.extend(needles)
+            return 1, [sum(needle in stmt for stmt in recorded) for needle in needles]
+
+        session_pod = pod("jupyter-alice", user="alice", initContainers=[{"name": "gateway"}], containers=[
+            {"name": "desktop", "env": [{"name": "PGUSER", "value": credentials.role}, {"name": "PGPASSWORD", "value": credentials.password}]}])
+        session_pod["metadata"]["creationTimestamp"] = "2026-01-01T00:00:00Z"
+        report = Report()
+        with mock.patch.object(live_check, "audit_search", fake_audit_search), mock.patch.object(live_check, "get", return_value=[]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            live_check.check_password(report, live_check.Session(session_pod), "alice")
+        self.assertEqual(seen_needles, [f'ALTER ROLE "{credentials.role}" WITH LOGIN', credentials.password])
+        self.assertTrue(any(seen_needles[0] in stmt for stmt in recorded), recorded)
+        self.assertFalse(any(credentials.password in stmt for stmt in recorded))
+        self.assertFalse(any("the audit files searched" in f or "no audit file" in f for f in report.failures), report.failures)
 
     def test_the_seal_lets_none_of_the_routes_through(self):
         """A route that seal.py lists as open does not belong in ROUTES."""

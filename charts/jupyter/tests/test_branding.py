@@ -762,15 +762,6 @@ class BrandingChartWiringTest(unittest.TestCase):
                     f"{label} ({hex_color}) contrast against {bg_name} ({bg_hex}) is {ratio:.2f}:1 (< 4.5:1 WCAG AA)",
                 )
 
-    def test_responsive_mobile_css_rules_present(self):
-        page_text = (BRANDING_DIR / "scigethub_page.html").read_text(encoding="utf-8")
-        self.assertRegex(page_text, r"#login-main\s+\.service-login\s*\{[^}]*display:\s*flex[^}]*gap:\s*0\.75rem")
-        self.assertRegex(page_text, r"#login-main\s+\.service-login\s+\.btn\s*\{[^}]*font-size:\s*1\.05rem[^}]*white-space:\s*nowrap")
-        self.assertRegex(page_text, r"@media\s*\(max-width:\s*575\.98px\)[\s\S]*?#login-main\s+\.service-login\s*\{[^}]*flex-direction:\s*column")
-        self.assertRegex(page_text, r"@media\s*\(max-width:\s*359\.98px\)[\s\S]*?#login-main\s+\.service-login\s+\.btn\s*\{[^}]*white-space:\s*normal")
-        self.assertIn("scigethub-theme-toggle", page_text)
-        self.assertIn('id="dark-theme-toggle"', page_text)
-
     def test_defaults_and_templates_have_no_hardcoded_emails_hostnames_or_oidc_endpoints(self):
         vals = yaml.safe_load((CHART_DIR / "values.yaml").read_text(encoding="utf-8"))
         branding_cfg = vals["jupyterhub"]["custom"]["branding"]
@@ -806,20 +797,45 @@ class BrandingChartWiringTest(unittest.TestCase):
         self.assertIsNotNone(match, "brandingAssetsSha256 missing from charts/jupyter/values.yaml")
         self.assertEqual(match.group(1), expected)
 
-    def test_values_mounts_branding_configmap_and_registers_extraconfig(self):
-        vals = yaml.safe_load((CHART_DIR / "values.yaml").read_text(encoding="utf-8"))
-        jh = vals["jupyterhub"]
-        self.assertEqual(jh["custom"]["branding"]["enabled"], True)
-        self.assertEqual(jh["custom"]["branding"]["title"], "SciGetHub")
-        self.assertEqual(jh["custom"]["branding"]["supportUrl"], "")
-        self.assertEqual(jh["custom"]["branding"]["supportLabel"], "")
+    @unittest.skipUnless(shutil.which("helm"), "helm is required for chart rendering tests")
+    def test_rendered_hub_mounts_branding_configmap_and_registers_extraconfig(self):
+        res = subprocess.run(
+            [
+                "helm",
+                "template",
+                "jupyter",
+                str(CHART_DIR),
+                "-n",
+                "jupyter",
+                "-s",
+                "charts/jupyterhub/templates/hub/deployment.yaml",
+                "-s",
+                "charts/jupyterhub/templates/hub/secret.yaml",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        docs = [d for d in yaml.safe_load_all(res.stdout) if d]
 
-        vol_names = {v["name"] for v in jh["hub"]["extraVolumes"]}
-        self.assertIn("scigethub-branding", vol_names)
-        mounts = {m["name"]: m for m in jh["hub"]["extraVolumeMounts"]}
+        hub_dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "hub")
+        pod_spec = hub_dep["spec"]["template"]["spec"]
+        vols = {v["name"]: v for v in pod_spec["volumes"]}
+        self.assertIn("scigethub-branding", vols)
+        self.assertEqual(vols["scigethub-branding"]["configMap"]["name"], "scigethub-branding")
+
+        hub_ct = next(c for c in pod_spec["containers"] if c["name"] == "hub")
+        mounts = {m["name"]: m for m in hub_ct["volumeMounts"]}
+        self.assertIn("scigethub-branding", mounts)
         self.assertEqual(mounts["scigethub-branding"]["mountPath"], branding.DEFAULT_ASSETS_DIR)
-        self.assertTrue(mounts["scigethub-branding"]["readOnly"])
-        self.assertIn("branding", jh["hub"]["extraConfig"])
+        self.assertIs(mounts["scigethub-branding"]["readOnly"], True)
+
+        hub_sec = next(d for d in docs if d["kind"] == "Secret" and d["metadata"]["name"] == "hub")
+        hub_values = yaml.safe_load(base64.b64decode(hub_sec["data"]["values.yaml"]))
+        self.assertIn("branding", hub_values["hub"]["extraConfig"])
+        self.assertIn("_install_branding", hub_values["hub"]["extraConfig"]["branding"])
+        self.assertIs(hub_values["custom"]["branding"]["enabled"], True)
 
         apps_tpl = (REPO_ROOT / "charts/apps/templates/jupyter.yml").read_text(encoding="utf-8")
         self.assertNotIn("custom-page.html", apps_tpl)

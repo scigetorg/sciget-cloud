@@ -1,6 +1,8 @@
 import importlib.util
 import sqlite3
+import tempfile
 import unittest
+from unittest import mock
 import zlib
 from pathlib import Path
 
@@ -58,11 +60,9 @@ class ParseLineTest(unittest.TestCase):
     def test_successful_catalog_fetch(self):
         self.assertEqual(usage_mod.parse_line(CATALOG_LINE), (REPO, ROOT))
 
-    def test_ignores_failed_fetch(self):
-        self.assertIsNone(usage_mod.parse_line(CATALOG_LINE.replace("TCP_MISS/200", "TCP_MISS/404")))
-
     def test_ignores_other_lines(self):
         for line in [
+            CATALOG_LINE.replace("TCP_MISS/200", "TCP_MISS/404"),
             "1794980138.776      0 172.16.0.190 NONE_NONE/000 0 - error:transaction-end-before-headers - HIER_NONE/- -",
             "1794980338.941    192 172.16.0.225 TCP_MISS/200 1142 GET http://s1.test/cvmfs/"
             "cvmfs-config.cern.ch/data/40/8697f21d2281270150768c856822d20bb20c76 - HIER_DIRECT/1.2.3.4 -",
@@ -152,6 +152,56 @@ class UsageTest(unittest.TestCase):
         rendered = usage.render()
         self.assertNotIn("\nfake_metric 1", rendered)
         self.assertIn(r'container="bad\"name\nfake_metric 1"', rendered)
+
+    def test_observe_overflow_past_max_pending_increments_unresolved(self):
+        usage = usage_mod.Usage(REPO)
+        usage.apply_lookup(self.PATHS, 1000.0)
+        with mock.patch.object(usage_mod, "MAX_PENDING", 3):
+            for idx in range(5):
+                usage.observe(f"{idx:040x}", float(idx))
+            # Known hashes still count even when the pending buffer is full.
+            usage.observe(FSL, 10.0)
+
+        self.assertEqual(len(usage.pending), 3)
+        self.assertEqual(metrics(usage)[UNRESOLVED], 2)
+        self.assertEqual(metrics(usage)[fetches("fsl_6.0.3_20200905")], 1)
+
+
+class FollowTest(unittest.TestCase):
+    def test_follow_buffers_partial_lines_and_handles_truncation_and_rotation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "access.log"
+            log_path.write_text("partial-", encoding="utf-8")
+
+            with mock.patch.object(usage_mod.time, "sleep"):
+                gen = usage_mod.follow(str(log_path))
+                try:
+                    # Partial line without trailing newline is buffered, not emitted.
+                    self.assertIsNone(next(gen))
+
+                    # Completing the line emits the combined line.
+                    with log_path.open("a", encoding="utf-8") as fh:
+                        fh.write("line-1\n")
+                    self.assertEqual(next(gen), "partial-line-1\n")
+                    self.assertIsNone(next(gen))
+
+                    # Log truncation (size < tell) triggers reopen from offset 0.
+                    log_path.write_text("short\n", encoding="utf-8")
+                    self.assertIsNone(next(gen))
+                    self.assertEqual(next(gen), "short\n")
+
+                    # Log rotation (new inode at same path) triggers reopen and reads new file.
+                    rotated = Path(tmp) / "access.log.1"
+                    log_path.rename(rotated)
+                    log_path.write_text("after-rotate\n", encoding="utf-8")
+                    self.assertIsNone(next(gen))
+                    self.assertEqual(next(gen), "after-rotate\n")
+
+                    # Unlinking lets follow() close its open file handle cleanly before gen.close().
+                    log_path.unlink()
+                    self.assertIsNone(next(gen))
+                finally:
+                    gen.close()
 
 
 if __name__ == "__main__":

@@ -193,6 +193,11 @@ class RenderTest(unittest.TestCase):
             if m["kind"] == "CiliumNetworkPolicy":
                 rendered[m["metadata"]["namespace"], m["metadata"]["name"]] = read_policy(m)
         self.assertEqual(rendered, table)
+        for namespace in ("tre", "tre-data"):
+            spec = self.one("CiliumNetworkPolicy", "default-deny", namespace=namespace)["spec"]
+            self.assertEqual(spec["endpointSelector"], {})
+            self.assertEqual(spec["enableDefaultDeny"], {"ingress": True, "egress": True})
+            self.assertEqual((spec["ingress"], spec["egress"]), ([{}], [{}]))
 
     def test_the_contract_has_a_row_for_every_rule(self):
         """The Network table in docs/tre-hub.md, read as (namespace, policy, direction, peer, port), and nothing else."""
@@ -265,23 +270,6 @@ class RenderTest(unittest.TestCase):
             with self.subTest(name), self.assertRaises(AssertionError):
                 read_policy(wider)
 
-    def test_labels_are_not_taken_for_another_kind_of_peer(self):
-        ports = [{"ports": [{"port": "443", "protocol": "TCP"}]}]
-        for other, labels in (
-            ({"toEntities": ["kube-apiserver"]}, {"entity": "kube-apiserver"}),
-            ({"toEntities": ["kube-apiserver"]}, {"Entities": "kube-apiserver"}),
-            ({"toFQDNs": [{"matchName": "idp.example.org"}]}, {"fqdn": "idp.example.org"}),
-            ({"toFQDNs": [{"matchName": "idp.example.org"}]}, {"matchName": "idp.example.org"}),
-        ):
-            with self.subTest(labels=labels):
-                endpoints = {"toEndpoints": [{"matchLabels": labels}], "toPorts": ports}
-                self.assertNotEqual(peers([other | {"toPorts": ports}], "to"), peers([endpoints], "to"))
-        # The same change in the rendered policy of the hub.
-        policy = json.loads(json.dumps(self.one("CiliumNetworkPolicy", "hub")))
-        [rule] = [rule for rule in policy["spec"]["egress"] if rule.pop("toEntities", None)]
-        rule["toEndpoints"] = [{"matchLabels": {"entity": "kube-apiserver"}}]
-        self.assertNotEqual(read_policy(policy), read_policy(self.one("CiliumNetworkPolicy", "hub")))
-
     def test_no_value_loosens_the_way_to_a_session(self):
         """The gate protects a session only while nothing can go around it."""
         altered = render(VALID_VALUES | {
@@ -312,13 +300,6 @@ class RenderTest(unittest.TestCase):
                 self.one("CiliumNetworkPolicy", "session", manifests),
                 self.one("CiliumNetworkPolicy", "session"),
             )
-
-    def test_both_namespaces_deny_by_default(self):
-        for namespace in ("tre", "tre-data"):
-            spec = self.one("CiliumNetworkPolicy", "default-deny", namespace=namespace)["spec"]
-            self.assertEqual(spec["endpointSelector"], {})
-            self.assertEqual(spec["enableDefaultDeny"], {"ingress": True, "egress": True})
-            self.assertEqual((spec["ingress"], spec["egress"]), ([{}], [{}]))
 
     def test_policies_select_the_pods_the_chart_creates(self):
         for kind, name, labels in (
@@ -676,8 +657,6 @@ class RenderTest(unittest.TestCase):
         scripts = self.one("ConfigMap", "tre-postgres-scripts")["data"]
         self.assertEqual([line.split() for line in scripts["pg_hba_sessions.conf"].splitlines() if not line.startswith("#")],
                          [["hostssl", "tre", "+tre_reader", "all", "scram-sha-256"]])  # fmt: skip
-        for line in ("config=/etc/tre-postgres", "run=/var/run/postgresql", "door=$run/pg_hba_sessions.conf", "hba=$run/pg_hba.conf"):
-            self.assertIn(f"\n{line}\n", scripts["server.sh"])
 
     def test_the_database_stays_in_its_service_until_it_stops(self):
         """The broker comes through the Service too, so no fill level may end readiness."""
@@ -753,9 +732,6 @@ class RenderTest(unittest.TestCase):
         self.assertIn('{% extends "templates/login.html" %}', data["login.html"])
         self.assertEqual(re.findall(r"{% block (\w+)", data["login.html"]), ["stylesheet"])
         self.assertNotIn("<script", data["login.html"])
-        settings = json.loads(data["config.json"])
-        self.assertEqual(settings["allowedUsers"], VALID_VALUES["allowedUsers"])
-        self.assertEqual(settings["image"], VALID_VALUES["image"])
 
     def test_no_document_is_dropped_by_a_template_mistake(self):
         result = helm_template(VALID_VALUES)

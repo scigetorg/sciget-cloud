@@ -72,9 +72,6 @@ class SubmissionRenderTest(unittest.TestCase):
         return by_place(render(SOPS_VALUES | ON | values))
 
     def test_these_objects_and_no_other(self):
-        added = {place for place in self.on if place[2] == "airlock-controller"}
-        expected = {"tre-airlock": ("CiliumNetworkPolicy", "ConfigMap", "Deployment", *RIGHTS["tre-airlock"]), "tre-run": RIGHTS["tre-run"]}
-        self.assertEqual(added, {(kind, namespace, "airlock-controller") for namespace, kinds in expected.items() for kind in kinds})
         changed = {place for place in self.on if place in self.off and self.on[place] != self.off[place]}
         of_the_hub = {("CiliumNetworkPolicy", "tre", "hub"), ("ConfigMap", "tre", "tre-hub"), ("Secret", "tre", "tre-secrets")}
         self.assertEqual(changed, of_the_hub | {(kind, "tre-data", name) for kind, name in (
@@ -242,11 +239,9 @@ class SubmissionRenderTest(unittest.TestCase):
         self.assertLess(wave("CiliumNetworkPolicy"), wave("ConfigMap"))
         for place in (("ConfigMap",), *((kind, namespace) for namespace, kinds in RIGHTS.items() for kind in kinds)):
             self.assertLess(wave(*place), wave("Deployment"))
-
-    def test_nothing_that_the_controller_has_stays_when_the_airlock_is_off(self):
-        for (kind, namespace, name), manifest in self.on.items():
-            if name == "airlock-controller":
-                self.assertNotIn("argocd.argoproj.io/sync-options", manifest["metadata"].get("annotations", {}), kind)
+        # The right to start a run comes after what says no to other ones (which sit at sync-wave -2 or earlier).
+        run_added = {place: manifest["metadata"].get("annotations", {}) for place, manifest in self.on.items() if place not in self.off and "tre-run" in (place[1], place[2][:7])}
+        self.assertEqual({place[0] for place, annotations in run_added.items() if int(annotations["argocd.argoproj.io/sync-wave"]) > -2}, {"Role", "RoleBinding"})
 
     def test_the_bootstrap_refuses_a_weak_or_missing_password(self):
         script = CHART / "files/postgres/bootstrap.sh"

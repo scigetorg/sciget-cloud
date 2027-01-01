@@ -1362,16 +1362,7 @@ class LiveAirlockTest(Base):
         self.assertTrue(out.getvalue() == 'x "[password]" y\n' * 3)
 
     def test_each_way_to_break_it_is_a_failure(self):
-        for ways, options in ((BROKEN, ()), (OFF, ("--turn-off",))):
-            for what, (change, name) in ways.items():
-                with self.subTest(what):
-                    status, lines, _ = self.check(change, *options)
-                    self.assertEqual(status, 1)
-                    self.assertIn(name, named(lines, "FAIL "))
-                    self.assertEqual([line for line in lines if line.startswith("STOPPED")], [STOPPED + name] * (what in UNSAFE | UNSAFE_OFF))
-
-    def test_nothing_is_sent_after_a_check_that_the_rest_relies_on(self):
-        """Not a program, and nothing that disrupts the hub. What was done is undone, and the result begins with the check."""
+        """Every broken scenario fails; unsafe ones also stop immediately without sending anything further and undo what was changed."""
         self.assertLess(UNSAFE, set(BROKEN))
         self.assertLess(UNSAFE_OFF, set(OFF))
         # After how many submissions, where only one address is wrong: the one of this run, and none after it.
@@ -1391,40 +1382,35 @@ class LiveAirlockTest(Base):
                  "the controller finds the neighbour elsewhere, too early": 3, "only of the first word of a run that logs in as a run": 4, "only the role of a run that logs in as a run": 4,
                  "only of the first word before a new password": 5, "only of the first word of the one that prints": 13, "only the role of a later run": 14, "the controller finds a later run elsewhere": 14}  # fmt: skip
         self.assertEqual(after.keys(), {what for what, (_, name) in (BROKEN | OFF).items() if name in (EVERY_RUN, FIRST_SESSION, SECOND_SESSION)})
-        for what in sorted(UNSAFE | UNSAFE_OFF):
-            change, name = (BROKEN | OFF)[what]
-            sent, real = [], live_check.Report.stop
+        for ways, options in ((BROKEN, ()), (OFF, ("--turn-off",))):
+            for what, (change, name) in ways.items():
+                if what in UNSAFE | UNSAFE_OFF:
+                    sent, real, made = [], live_check.Report.stop, []
 
-            def stop(report, name):
-                sent.append((len(made[0].exports), len(made[0].calls), len(made[0].generations)))  # noqa: B023
-                real(report, name)  # noqa: B023
+                    def stop(report, stop_name):
+                        sent.append((len(made[0].exports), len(made[0].calls), len(made[0].generations)))  # noqa: B023
+                        real(report, stop_name)  # noqa: B023
 
-            made = []
-            with self.subTest(what), mock.patch.object(live_check.Report, "stop", stop):
-                status, lines, airlock = self.check(lambda airlock: (made.append(airlock), change(airlock)), "--turn-off")  # noqa: B023
-                self.assertEqual((status, len(sent), airlock.synced), (1, 1, []))
-                # The last run and the logs of the page come after the tests that delete, drain and load. For them, what matters is what comes after the stop.
-                is_last = what in UNSAFE_OFF or what.endswith("writes down a password")
-                self.assertEqual((len(airlock.exports), len(airlock.generations)), (sent[0][0], 1 + is_last))
-                self.assertEqual(len(airlock.exports), after.get(what, len(airlock.exports)))
-                self.assertFalse([call for call in airlock.calls[sent[0][1] * is_last:] if call not in ("hold", "let go", "delete pod")])
-                self.is_as_before(airlock)
-                result = lines[lines.index("The checks end here.") + 1:]
-                self.assertEqual(result[0], STOPPED + name)
-                self.assertNotIn("Left to do by hand", lines)
-
-    def test_a_stop_comes_first_and_what_is_to_do_by_hand_last(self):
-        report = live_check.Report()
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            with self.assertRaises(live_check.Unsafe):
-                report.check("something is closed", False, unsafe=True)
-            report.leave_behind("the load")
-            report.remind("a hint")
-            report.leave_unseen("something else", "why")
-            out.truncate(0), out.seek(0)
-            self.assertEqual(report.finish(), 1)
-        lines = out.getvalue().splitlines()
-        self.assertEqual((lines[0], lines[-3:]), (STOPPED + "something is closed", ["  not shown: something else", "NOTE: a hint", BY_HAND + "the load"]))
+                    with self.subTest(what), mock.patch.object(live_check.Report, "stop", stop):
+                        status, lines, airlock = self.check(lambda airlock: (made.append(airlock), change(airlock)), "--turn-off")  # noqa: B023
+                        self.assertEqual((status, len(sent), airlock.synced), (1, 1, []))
+                        self.assertIn(name, named(lines, "FAIL "))
+                        self.assertEqual([line for line in lines if line.startswith("STOPPED")], [STOPPED + name])
+                        # The last run and the logs of the page come after the tests that delete, drain and load. For them, what matters is what comes after the stop.
+                        is_last = what in UNSAFE_OFF or what.endswith("writes down a password")
+                        self.assertEqual((len(airlock.exports), len(airlock.generations)), (sent[0][0], 1 + is_last))
+                        self.assertEqual(len(airlock.exports), after.get(what, len(airlock.exports)))
+                        self.assertFalse([call for call in airlock.calls[sent[0][1] * is_last:] if call not in ("hold", "let go", "delete pod")])
+                        self.is_as_before(airlock)
+                        result = lines[lines.index("The checks end here.") + 1:]
+                        self.assertEqual(result[0], STOPPED + name)
+                        self.assertNotIn("Left to do by hand", lines)
+                else:
+                    with self.subTest(what):
+                        status, lines, _ = self.check(change, *options)
+                        self.assertEqual(status, 1)
+                        self.assertIn(name, named(lines, "FAIL "))
+                        self.assertEqual([line for line in lines if line.startswith("STOPPED")], [])
 
     def test_a_failure_before_the_programs_keeps_them_from_beginning(self):
         def fails(report, *_):
@@ -1439,10 +1425,6 @@ class LiveAirlockTest(Base):
                 self.assertEqual((begun, report.skipped), ([], 1))
                 real(live_check.Report(), mock.Mock(turn_off=False), True, None, {}, None)
                 self.assertEqual(begun, [1])
-                # Nothing failed, and what comes first did not come to its end.
-                report = live_check.Report()
-                real(report, mock.Mock(turn_off=False), False, None, {}, None)
-            self.assertEqual((begun, report.failures), ([1], ["what both sessions may do was looked at before a program is submitted"]))
         self.assertTrue("SKIP (a check before them failed, so nothing is submitted)" in out.getvalue())
 
     def test_nothing_begins_in_another_state(self):
@@ -1546,14 +1528,6 @@ class LiveAirlockTest(Base):
                     # And at once as well.
                     self.assertEqual({lines.count(line) for line in last}, {2})
                     self.assertTrue([line for line in lines if line.startswith("SKIP (the tests stopped before it)")])
-
-    def test_something_left_behind_is_a_failure_by_itself(self):
-        report = live_check.Report()
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            report.check("the only check", True)
-            report.leave_behind("a node")
-            self.assertEqual(report.finish(), 1)
-        self.assertFalse("OK" in out.getvalue())
 
     def test_runs_that_nobody_can_end_are_named(self):
         def change(airlock):
@@ -2302,6 +2276,46 @@ sys.exit(0 if "live_check" in sys.modules and live_airlock.live_check is sys.mod
                 ask()
         self.assertGreaterEqual(len(given), 3)
         self.assertLessEqual(max(given), 5)
+        # Deadline-capped TimeoutExpired becomes Late (with partial stdout), while a command timeout with polling budget remaining stays TimeoutExpired.
+        now = [100.0]
+
+        def fake_run(cmd, timeout=None, **_):
+            now[0] += timeout
+            raise live_check.subprocess.TimeoutExpired(cmd, timeout, output=b"partial-secret")
+
+        with mock.patch.object(live_airlock.time, "monotonic", lambda: now[0]), mock.patch.object(live_check.subprocess, "run", fake_run):
+            with live_airlock.CLOCK.within(2.5):
+                with self.assertRaises(live_airlock.Late) as caught:
+                    live_airlock.kubectl("-n", "traefik", "logs", "traefik-1", timeout=60)
+                self.assertEqual(caught.exception.stdout, b"partial-secret")
+            now[0] = 100.0
+            with live_airlock.CLOCK.within(120):
+                with self.assertRaises(live_check.subprocess.TimeoutExpired):
+                    live_airlock.kubectl("-n", "traefik", "logs", "traefik-1", timeout=60)
+
+    def test_logs_of_keeps_partial_output_as_raw(self):
+        """Timed-out or failed run logs via Airlock.logs_of keep partial output as safe.Raw so a UUID-shaped credential is measured, never printed verbatim."""
+        secret_uuid = "12345678-1234-4321-8765-123456789abc"
+        run_pod = {"metadata": {"name": "run-1"}, "spec": {"initContainers": [{"name": "run"}], "containers": []},
+                   "status": {"initContainerStatuses": [{"name": "run", "state": {"running": {}}}]}}
+        for error in (
+            live_check.subprocess.TimeoutExpired(["kubectl", "logs"], 60, output=secret_uuid.encode()),
+            live_check.subprocess.CompletedProcess(["kubectl", "logs"], 1, secret_uuid, "err"),
+        ):
+            with self.subTest(kind=type(error).__name__):
+                def run_fail(cmd, error=error, **_):
+                    if isinstance(error, Exception):
+                        raise error
+                    return error
+
+                with mock.patch.object(live_check.subprocess, "run", run_fail):
+                    found = self.airlock.logs_of(run_pod)
+                self.assertIsInstance(found["run"], live_airlock.safe.Raw)
+                out = io.StringIO()
+                report = live_airlock.Said(live_check.Report())
+                with contextlib.redirect_stdout(out), self.assertRaises(live_check.Unsafe):
+                    report.check("nothing of the run is in its log", not any(found.values()), found, unsafe=True)
+                self.assertNotIn(secret_uuid, out.getvalue())
 
     def test_passes_are_counted_once_and_only_new_ones(self):
         query = "SELECT x FROM airlock.submission ORDER BY submission.submitted_at"

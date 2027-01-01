@@ -221,17 +221,6 @@ class TeachingCohortsTest(unittest.TestCase):
         self.assertIsNotNone(match, "teachingCohortsModuleSha256 missing from values.yaml")
         self.assertEqual(match.group(1), expected)
 
-    def test_noop_when_disabled(self):
-        c = make_config_obj(
-            load_roles=[{"name": "prometheus", "scopes": ["read:metrics"]}],
-            load_groups={"staff": ["ops"]},
-        )
-        res = teaching_cohorts.install(c, lambda key, default=None: {"enabled": False})
-        self.assertEqual(res, [])
-        self.assertEqual(len(c.JupyterHub.load_roles), 1)
-        self.assertEqual(c.JupyterHub.load_groups, {"staff": ["ops"]})
-        self.assertIs(c.JupyterHub.admin_access, False)
-
     def test_refuses_global_admin_access(self):
         c = make_config_obj(admin_access=True)
         cfg = {
@@ -937,12 +926,19 @@ class TeachingCohortsTest(unittest.TestCase):
             async def start(self):
                 self.started = True
 
-        c = make_config_obj()
-        teaching_cohorts.install(
+        c = make_config_obj(
+            load_roles=[{"name": "prometheus", "scopes": ["read:metrics"]}],
+            load_groups={"staff": ["ops"]},
+        )
+        res = teaching_cohorts.install(
             c,
             lambda key, default=None: {"enabled": False} if "teachingCohorts" in key else default,
             hub_cls=FakeHub,
         )
+        self.assertEqual(res, [])
+        self.assertEqual(c.JupyterHub.load_roles, [{"name": "prometheus", "scopes": ["read:metrics"]}])
+        self.assertEqual(c.JupyterHub.load_groups, {"staff": ["ops"]})
+        self.assertIs(c.JupyterHub.admin_access, False)
 
         db = FakeDb()
         u_inst = FakeOrmUser("prof-old", cookie_id="old-cookie", api_tokens=["t1"])

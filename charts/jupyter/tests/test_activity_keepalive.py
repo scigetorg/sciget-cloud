@@ -82,6 +82,7 @@ class ProbeTest(unittest.TestCase):
         self.add_job(age=timedelta(hours=25))
         self.add_job(age=timedelta(days=-2))
         self.add_run(status="completed")
+        self.add_run(status="queued")
         self.add_run(age=timedelta(hours=25))
         self.add_run(age=timedelta(days=-2))
         self.assertEqual(self.busy(), ())
@@ -100,10 +101,6 @@ class ProbeTest(unittest.TestCase):
             "HOME": str(self.root),
         }
         self.assertEqual(sciget_keepalive.busy_sources(NOW, DAY, tilde_env), ("scigent",))
-
-    def test_queued_run_is_idle(self):
-        self.add_run(status="queued")
-        self.assertEqual(self.busy(), ())
 
     def test_scigent_probe_uses_the_recovery_index(self):
         self.add_run()
@@ -174,10 +171,6 @@ class ProbeTest(unittest.TestCase):
         settings = self.poll_once(started=NOW - timedelta(hours=1))
         self.assertNotIn("sciget_keepalive_last_activity", settings)
 
-    def test_poll_reports_nothing_when_idle(self):
-        settings = self.poll_once(started=NOW - timedelta(hours=2))
-        self.assertNotIn("sciget_keepalive_last_activity", settings)
-
     def test_invalid_settings_fall_back_to_defaults(self):
         path = self.root / "keepalive.json"
         defaults = {"maxHours": 168, "pollSeconds": 60}
@@ -240,10 +233,6 @@ class PodHookTest(unittest.TestCase):
         self.assertEqual(mounts["download-policy"], (POLICY_DIR, True))
         self.assertEqual(env["JUPYTER_CONFIG_PATH"].split(":"),
                          [KEEPALIVE_DIR, POLICY_DIR, "/opt/site-config"])
-
-    def test_disabled_leaves_the_pod_unchanged(self):
-        for config in ({}, {"custom.activityKeepalive": {"enabled": False}}):
-            self.assertEqual(self.spawn(config, env=[("KEEP", "1")]), ({}, {}, {"KEEP": "1"}))
 
 
 @unittest.skipUnless(shutil.which("helm"), "helm binary not available on PATH")

@@ -49,6 +49,7 @@ class FakeHubProxy:
         self.messages = []
         self.streams = 0
         self.answer = {}
+        self.close_with = None
         self.revoked = set()
         self.hub_down = False
         self.hub_hangs = False
@@ -63,7 +64,12 @@ class FakeHubProxy:
                 self.set_header("Set-Cookie", "from=upstream; Path=/")
                 self.set_header("X-Internal", "1")
                 for name, value in outer.answer.get("headers", {}).items():
-                    self.set_header(name, value)
+                    if isinstance(value, list):
+                        self.clear_header(name)
+                        for item in value:
+                            self.add_header(name, item)
+                    else:
+                        self.set_header(name, value)
                 if outer.answer.get("stream"):
                     self.write("first")
                     await self.flush()
@@ -78,6 +84,8 @@ class FakeHubProxy:
 
             def on_message(self, message):
                 outer.messages.append(message)
+                if outer.close_with:
+                    self.close(*outer.close_with)
 
             def on_close(self):
                 outer.streams -= 1
@@ -302,8 +310,12 @@ class HeaderTest(GateTest):
         self.assertIn(f"connect-src https://{here} wss://{here};", policy)
         self.assertIn("frame-ancestors 'none'", policy)
         self.assertEqual({name: headers.get_list(name) for name in (
-            "X-Content-Type-Options", "Cross-Origin-Opener-Policy", "Referrer-Policy")}, {
-            "X-Content-Type-Options": ["nosniff"], "Cross-Origin-Opener-Policy": ["same-origin"],
+            "X-Content-Type-Options", "Cross-Origin-Opener-Policy", "Cross-Origin-Resource-Policy",
+            "Permissions-Policy", "Referrer-Policy")}, {
+            "X-Content-Type-Options": ["nosniff"],
+            "Cross-Origin-Opener-Policy": ["same-origin"],
+            "Cross-Origin-Resource-Policy": ["same-origin"],
+            "Permissions-Policy": ["camera=(), microphone=(), display-capture=(), clipboard-read=(), clipboard-write=()"],
             "Referrer-Policy": ["no-referrer"]})
 
     def test_refusals_carry_the_policy_too(self):
@@ -336,6 +348,10 @@ class HeaderTest(GateTest):
         self.assertIn("jupyterhub-session-id=s", sent.headers["Cookie"])
         self.assertNotIn("X-Hop", sent.headers)
         self.assertEqual(reply.headers["Set-Cookie"], "from=upstream; Path=/")
+        self.upstream.answer = {"status": 302, "headers": {"Location": "/hub/user/alice/"}}
+        reply = self.get("/hub/")
+        self.assertEqual((reply.code, reply.headers["Location"]), (302, "/hub/user/alice/"))
+        self.assertEqual(len(self.upstream.requests), 2)
 
     def test_a_session_redirects_within_itself_or_to_the_hub_only(self):
         for location, code in {
@@ -352,6 +368,8 @@ class HeaderTest(GateTest):
             if code == 502:
                 self.assertNotIn("Location", reply.headers)
                 self.assertNotIn(b"leak", reply.body)
+            else:
+                self.assertEqual(reply.headers["Location"], location)
 
     def test_a_session_serves_the_types_of_its_page_only(self):
         for kind, code in {
@@ -364,13 +382,10 @@ class HeaderTest(GateTest):
             reply = self.get("/user/alice/x")
             self.assertEqual(reply.code, code, kind)
             self.assertEqual(b"leak" in reply.body, code == 200, kind)
-
-    def test_redirects_go_to_the_browser(self):
-        self.upstream.answer = {"status": 302, "headers": {"Location": "/hub/user/alice/"}}
-        for path in ("/hub/", "/user/alice/"):
-            reply = self.get(path)
-            self.assertEqual((reply.code, reply.headers["Location"]), (302, "/hub/user/alice/"))
-        self.assertEqual(len(self.upstream.requests), 2)
+        self.upstream.answer = {"headers": {"Content-Type": ["text/html", "text/html"]}, "body": "leak"}
+        reply = self.get("/user/alice/x")
+        self.assertEqual(reply.code, 502)
+        self.assertNotIn(b"leak", reply.body)
 
     def test_query_strings_are_not_logged(self):
         with self.assertLogs("tornado", "INFO") as logs:
@@ -495,50 +510,61 @@ class WebSocketTest(GateTest):
                 await asyncio.sleep(0.01)
 
     @testing.gen_test
-    async def test_an_open_stream_ends_with_its_login(self):
+    async def test_upstream_close_reason_is_stripped(self):
+        self.upstream.close_with = (1008, "secret upstream reason")
+        connection = await self.connect()
+        self.assertEqual(await connection.read_message(), b"\x04video")
+        await connection.write_message("kd,65")
+        self.assertIsNone(await asyncio.wait_for(connection.read_message(), 2))
+        self.assertEqual((connection.close_code, connection.close_reason or ""), (1008, ""))
+
+    @testing.gen_test
+    async def test_an_open_stream_ends_when_login_cannot_be_confirmed(self):
         self.assertLessEqual(tre_gate.RECHECK_SECONDS + tre_gate.RECHECK_TIMEOUT, 60)
-        await self.ends(lambda: self.upstream.revoked.add("alice"))
-
-    @testing.gen_test
-    async def test_an_open_stream_ends_with_its_scope(self):
-        with mock.patch.dict(USERS):
-            await self.ends(lambda: USERS.update(alice=USERS["noscope"]))
-
-    @testing.gen_test
-    async def test_an_open_stream_ends_when_the_hub_cannot_confirm_it(self):
-        await self.ends(lambda: setattr(self.upstream, "hub_down", True))
-
-    @testing.gen_test
-    async def test_an_open_stream_ends_when_the_hub_hangs(self):
-        await self.ends(lambda: setattr(self.upstream, "hub_hangs", True))
-        self.upstream.release.set()
-
-    @testing.gen_test
-    async def test_an_open_stream_ends_when_the_hub_answers_with_garbage(self):
-        for breaks in ("cut", "text"):
-            with self.subTest(breaks):
+        for name, change in (
+            ("revoked", lambda: self.upstream.revoked.add("alice")),
+            ("scope", lambda: USERS.update(alice=USERS["noscope"])),
+            ("hub_down", lambda: setattr(self.upstream, "hub_down", True)),
+            ("hub_hangs", lambda: setattr(self.upstream, "hub_hangs", True)),
+            ("cut", lambda: setattr(self.upstream, "hub_breaks", "cut")),
+            ("text", lambda: setattr(self.upstream, "hub_breaks", "text")),
+        ):
+            with self.subTest(name), mock.patch.dict(USERS):
                 self.upstream.messages.clear()
-                await self.ends(lambda: setattr(self.upstream, "hub_breaks", breaks))
-                self.upstream.hub_breaks = None
+                try:
+                    await self.ends(change)
+                finally:
+                    self.upstream.revoked.clear()
+                    self.upstream.hub_down = False
+                    if self.upstream.hub_hangs:
+                        self.upstream.release.set()
+                        self.upstream.hub_hangs = False
+                        self.upstream.release = asyncio.Event()
+                    self.upstream.hub_breaks = None
 
     @testing.gen_test
-    async def test_an_open_stream_ends_with_a_malformed_user(self):
+    async def test_an_open_stream_ends_on_recheck_failure(self):
         for model in ({"kind": "user"}, {**USERS["alice"], "name": None}, {**USERS["alice"], "scopes": None}, {"x": 1}):
-            with mock.patch.dict(USERS), self.subTest(model), self.assertLogs("tornado", "WARNING") as logs:
+            with mock.patch.dict(USERS), self.subTest(model=model), self.assertLogs("tornado", "WARNING") as logs:
                 self.upstream.messages.clear()
                 await self.ends(lambda: USERS.update(alice=model))
                 self.assertIn("Ended the stream at", "\n".join(logs.output))
 
-    @testing.gen_test
-    async def test_an_open_stream_ends_with_any_other_failure(self):
         class Unforeseen(BaseException):
             pass
 
-        for error in (RuntimeError("x"), Unforeseen("x"), asyncio.CancelledError()):
-            with self.subTest(error), mock.patch.object(tre_gate.OwnerOnly, "owns", autospec=True,
-                                                        side_effect=tre_gate.OwnerOnly.owns) as owns:
-                self.upstream.messages.clear()
-                await self.ends(lambda: setattr(owns, "side_effect", error))
+        with self.subTest("base_exception"), mock.patch.object(
+                tre_gate.OwnerOnly, "owns", autospec=True, side_effect=tre_gate.OwnerOnly.owns) as owns:
+            self.upstream.messages.clear()
+            await self.ends(lambda: setattr(owns, "side_effect", Unforeseen("x")))
+
+        def cancel_rechecks():
+            [task] = [t for t in asyncio.all_tasks() if t.get_coro().cr_code is tre_gate.SessionSocket.recheck.__code__]
+            task.cancel()
+
+        with self.subTest("cancelled"):
+            self.upstream.messages.clear()
+            await self.ends(cancel_rechecks)
 
     @testing.gen_test
     async def test_other_paths_take_no_websocket(self):
