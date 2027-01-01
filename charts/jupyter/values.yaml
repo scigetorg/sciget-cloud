@@ -213,10 +213,10 @@ jupyterhub:
     userApprovalModuleSha256: "af8a3538803d"
     # Kept in sync with sha256 of files/branding.py + files/branding/* (verified
     # by unit tests) so branding edits update the Hub Secret and roll the Hub.
-    brandingAssetsSha256: "7aff8147229b"
+    brandingAssetsSha256: "a628562ba4e1"
     # Kept in sync with sha256(files/pod_resize.py)[:12] (verified by unit
     # tests) so edits to pod_resize.py update the Hub Secret and roll the Hub.
-    podResizeModuleSha256: "08e77d48a578"
+    podResizeModuleSha256: "b0d98bbc3a6a"
     podResize:
       enabled: false
     orcidOAuth:

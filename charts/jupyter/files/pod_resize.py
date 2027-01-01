@@ -118,6 +118,29 @@ def _emit_metric(namespace: str, result: str, *, log=None) -> None:
             log.warning("Could not emit pod resize metric: %s", err)
 
 
+_SECURITY_AUDIT_RESULTS = frozenset(
+    {
+        "unauthorized",
+        "not_approved",
+        "envelope_denied",
+        "pod_replaced",
+        "cluster_denied",
+    }
+)
+_CTRL_OR_WS_RE = re.compile(r"[\x00-\x20\x7f]+")
+
+
+def _sanitize_log_token(value: Any, *, max_len: int = 128) -> str:
+    if value is None:
+        return "-"
+    text = _CTRL_OR_WS_RE.sub("_", str(value)).strip("_")
+    if not text:
+        return "-"
+    if len(text) > max_len:
+        return text[:max_len] + "..."
+    return text
+
+
 def _err_message(err: Exception) -> str:
     msg = getattr(err, "log_message", None)
     if isinstance(msg, str) and msg.strip():
@@ -2019,68 +2042,164 @@ class PodResizeRuntime:
     ) -> dict:
         namespace = getattr(spawner, "namespace", None) or "jupyter"
 
+        def _reject(
+            status_code: int,
+            reason: str,
+            message: str,
+            *,
+            metric_result: str | None = None,
+            action_val: Any = None,
+            pod_uid_val: Any = None,
+            from_profile: Any = None,
+            to_profile: Any = None,
+            prev: Any = None,
+            target: Any = None,
+            cause: Exception | None = None,
+        ):
+            res_label = metric_result or reason
+            _emit_metric(namespace, res_label, log=self.log)
+            self._audit(
+                actor=actor_name,
+                owner=owner_user.name,
+                server=server_name,
+                pod_uid=pod_uid_val,
+                action=action_val,
+                from_profile=from_profile,
+                to_profile=to_profile,
+                prev=prev,
+                target=target,
+                result=res_label,
+            )
+            err = _ResizeHTTPError(status_code, reason, message)
+            if cause is not None:
+                raise err from cause
+            raise err
+
         # 1. Strict request body validation.
         if not isinstance(body, dict):
-            raise _ResizeHTTPError(400, "invalid_request", "Request body must be a JSON object.")
+            _reject(400, "invalid_request", "Request body must be a JSON object.")
         action = body.get("action")
         if action == "resize":
             allowed_keys = {"action", "profile", "pod_uid"}
         elif action == "cancel":
             allowed_keys = {"action", "pod_uid"}
         else:
-            raise _ResizeHTTPError(400, "invalid_request", "Action must be 'resize' or 'cancel'.")
+            _reject(400, "invalid_request", "Action must be 'resize' or 'cancel'.", action_val=action)
         if set(body.keys()) != allowed_keys:
-            raise _ResizeHTTPError(400, "invalid_request", "Request contains missing or unexpected fields.")
+            _reject(
+                400,
+                "invalid_request",
+                "Request contains missing or unexpected fields.",
+                action_val=action,
+                pod_uid_val=body.get("pod_uid"),
+                to_profile=body.get("profile"),
+            )
         req_pod_uid = body.get("pod_uid")
         if not isinstance(req_pod_uid, str) or not req_pod_uid.strip():
-            raise _ResizeHTTPError(400, "invalid_request", "pod_uid must be a non-empty string.")
+            _reject(
+                400,
+                "invalid_request",
+                "pod_uid must be a non-empty string.",
+                action_val=action,
+                to_profile=body.get("profile"),
+            )
         req_pod_uid = req_pod_uid.strip()
 
         req_profile = None
         if action == "resize":
             req_profile = body.get("profile")
             if not isinstance(req_profile, str) or not req_profile.strip():
-                raise _ResizeHTTPError(400, "invalid_request", "profile must be a non-empty string.")
+                _reject(
+                    400,
+                    "invalid_request",
+                    "profile must be a non-empty string.",
+                    action_val=action,
+                    pod_uid_val=req_pod_uid,
+                )
             req_profile = req_profile.strip()
 
+        cur_resize_state = getattr(spawner, "_pod_resize_state", None)
+        cur_profile = cur_resize_state.get("profile") if isinstance(cur_resize_state, dict) else None
+
         # 2. Check owner account approval before locking/mutating.
-        self.check_owner_approved(authenticator, owner_user)
+        try:
+            self.check_owner_approved(authenticator, owner_user)
+        except _ResizeHTTPError as err:
+            _reject(
+                err.status_code,
+                err.reason,
+                err.message,
+                action_val=action,
+                pod_uid_val=req_pod_uid,
+                from_profile=cur_profile,
+                to_profile=req_profile,
+                cause=err,
+            )
 
         # 3. Non-blocking per-server POST lock (409 if another POST is running);
         #    briefly await state_lock if a GET is currently settling state.
         p_lock = self.post_lock(owner_user.name, server_name)
         if p_lock.locked():
-            _emit_metric(namespace, "busy", log=self.log)
-            raise _ResizeHTTPError(409, "resize_pending", "Another resize operation is already in progress for this server.")
+            _reject(
+                409,
+                "resize_pending",
+                "Another resize operation is already in progress for this server.",
+                metric_result="busy",
+                action_val=action,
+                pod_uid_val=req_pod_uid,
+                from_profile=cur_profile,
+                to_profile=req_profile,
+            )
 
         st_lock = self.state_lock(owner_user.name, server_name)
         async with p_lock, st_lock:
             if not getattr(spawner, "ready", False) or getattr(spawner, "pending", None):
-                _emit_metric(namespace, "not_running", log=self.log)
-                raise _ResizeHTTPError(409, "not_running", "Server is not currently running.")
+                _reject(
+                    409,
+                    "not_running",
+                    "Server is not currently running.",
+                    action_val=action,
+                    pod_uid_val=req_pod_uid,
+                    from_profile=cur_profile,
+                    to_profile=req_profile,
+                )
 
             if action == "resize":
                 rem = self.cooldown_remaining(owner_user.name, server_name)
                 if rem > 0:
-                    _emit_metric(namespace, "cooldown", log=self.log)
-                    raise _ResizeHTTPError(
+                    _reject(
                         429,
                         "cooldown",
                         f"Please wait {math.ceil(rem)} seconds before requesting another resize.",
+                        action_val=action,
+                        pod_uid_val=req_pod_uid,
+                        from_profile=cur_profile,
+                        to_profile=req_profile,
                     )
 
             resize_state = getattr(spawner, "_pod_resize_state", None)
             if not isinstance(resize_state, dict) or resize_state.get("v") != RESIZE_STATE_VERSION or not resize_state.get("pod_uid"):
-                _emit_metric(namespace, "unavailable", log=self.log)
-                raise _ResizeHTTPError(
+                _reject(
                     409,
                     "incompatible_profile",
                     "Live resizing is not available for this server until its next restart.",
+                    metric_result="unavailable",
+                    action_val=action,
+                    pod_uid_val=req_pod_uid,
+                    to_profile=req_profile,
                 )
 
+            cur_profile = resize_state.get("profile")
             if resize_state["pod_uid"] != req_pod_uid:
-                _emit_metric(namespace, "pod_replaced", log=self.log)
-                raise _ResizeHTTPError(409, "pod_replaced", "This server was restarted; refresh the page and try again.")
+                _reject(
+                    409,
+                    "pod_replaced",
+                    "This server was restarted; refresh the page and try again.",
+                    action_val=action,
+                    pod_uid_val=req_pod_uid,
+                    from_profile=cur_profile,
+                    to_profile=req_profile,
+                )
 
             # 4. Run full profile chain (reconciles teaching_cohorts) for resize.
             target_profile = None
@@ -2102,11 +2221,28 @@ class PodResizeRuntime:
                         req_profile, self.all_profiles, owner_groups, self.policies
                     )
                 except profile_access.ProfileAccessDenied as err:
-                    _emit_metric(namespace, "unauthorized", log=self.log)
-                    raise _ResizeHTTPError(403, "profile_not_authorized", _err_message(err)) from err
+                    _reject(
+                        403,
+                        "profile_not_authorized",
+                        _err_message(err),
+                        metric_result="unauthorized",
+                        action_val=action,
+                        pod_uid_val=req_pod_uid,
+                        from_profile=cur_profile,
+                        to_profile=req_profile,
+                        cause=err,
+                    )
                 except (KeyError, ValueError) as err:
-                    _emit_metric(namespace, "unknown_profile", log=self.log)
-                    raise _ResizeHTTPError(400, "unknown_profile", f"Unknown profile: {req_profile!r}") from err
+                    _reject(
+                        400,
+                        "unknown_profile",
+                        f"Unknown profile: {req_profile!r}",
+                        action_val=action,
+                        pod_uid_val=req_pod_uid,
+                        from_profile=cur_profile,
+                        to_profile=req_profile,
+                        cause=err,
+                    )
                 target_slug = profile_access.profile_slug(target_profile)
 
             # 5. Bounded retry loop on Kubernetes 409 Conflict (resourceVersion drift).
@@ -2138,6 +2274,7 @@ class PodResizeRuntime:
                     _persist_spawner_state(spawner, db=db)
 
                 prev_op_snapshot = copy.deepcopy(resize_state.get("op"))
+                cur_profile = resize_state.get("profile")
 
                 ok_owner, owner_err = verify_pod_ownership(
                     pod_dict,
@@ -2147,26 +2284,41 @@ class PodResizeRuntime:
                     escaped_username=escaped_username,
                 )
                 if not ok_owner:
-                    _emit_metric(namespace, owner_err, log=self.log)
-                    raise _ResizeHTTPError(
+                    _reject(
                         409,
                         owner_err if owner_err != "unavailable" else "incompatible_profile",
                         "Server pod is no longer eligible for in-place resizing.",
+                        metric_result=owner_err,
+                        action_val=action,
+                        pod_uid_val=req_pod_uid,
+                        from_profile=cur_profile,
+                        to_profile=target_slug or req_profile,
                     )
 
                 meta = pod_dict.get("metadata") or {}
                 resource_version = str(meta.get("resourceVersion") or "")
                 if not resource_version:
-                    raise _ResizeHTTPError(503, "cluster_unavailable", "Pod resourceVersion missing.")
+                    _reject(
+                        503,
+                        "cluster_unavailable",
+                        "Pod resourceVersion missing.",
+                        action_val=action,
+                        pod_uid_val=req_pod_uid,
+                        from_profile=cur_profile,
+                        to_profile=target_slug or req_profile,
+                    )
 
                 now_iso = datetime.now(timezone.utc).isoformat()
                 if action == "resize":
                     if view["state"] != "idle":
-                        _emit_metric(namespace, "resize_pending", log=self.log)
-                        raise _ResizeHTTPError(
+                        _reject(
                             409,
                             "resize_pending",
                             "A resize operation is already in progress or pending on this server.",
+                            action_val=action,
+                            pod_uid_val=req_pod_uid,
+                            from_profile=cur_profile,
+                            to_profile=target_slug,
                         )
                     if target_slug == resize_state.get("profile"):
                         return self.build_response_model(
@@ -2185,11 +2337,17 @@ class PodResizeRuntime:
                         **self._res_kwargs,
                     )
                     if not eligible or target_tuple is None:
-                        _emit_metric(namespace, "incompatible", log=self.log)
-                        raise _ResizeHTTPError(
+                        _reject(
                             409,
                             "incompatible_profile",
                             f"Cannot resize in-place to {target_profile.get('display_name') or target_slug}: {'; '.join(reasons)}.",
+                            metric_result="incompatible",
+                            action_val=action,
+                            pod_uid_val=req_pod_uid,
+                            from_profile=cur_profile,
+                            to_profile=target_slug,
+                            prev=view["actual"],
+                            target=target_tuple,
                         )
 
                     # Full pod resource envelope check (including sidecars & init containers).
@@ -2203,21 +2361,61 @@ class PodResizeRuntime:
                             res_kwargs=self._res_kwargs,
                         )
                     except profile_access.ProfileAccessDenied as err:
-                        _emit_metric(namespace, "envelope_denied", log=self.log)
-                        raise _ResizeHTTPError(403, "profile_not_authorized", _err_message(err)) from err
+                        _reject(
+                            403,
+                            "profile_not_authorized",
+                            _err_message(err),
+                            metric_result="envelope_denied",
+                            action_val=action,
+                            pod_uid_val=req_pod_uid,
+                            from_profile=cur_profile,
+                            to_profile=target_slug,
+                            prev=view["actual"],
+                            target=target_tuple,
+                            cause=err,
+                        )
 
                     # Final synchronous checks (no awaits between here and DB commit):
                     if not getattr(spawner, "ready", False) or getattr(spawner, "pending", None):
-                        raise _ResizeHTTPError(409, "not_running", "Server stopped before resize could start.")
-                    self.check_owner_approved(authenticator, owner_user)
+                        _reject(
+                            409,
+                            "not_running",
+                            "Server stopped before resize could start.",
+                            action_val=action,
+                            pod_uid_val=req_pod_uid,
+                            from_profile=cur_profile,
+                            to_profile=target_slug,
+                        )
+                    try:
+                        self.check_owner_approved(authenticator, owner_user)
+                    except _ResizeHTTPError as err:
+                        _reject(
+                            err.status_code,
+                            err.reason,
+                            err.message,
+                            action_val=action,
+                            pod_uid_val=req_pod_uid,
+                            from_profile=cur_profile,
+                            to_profile=target_slug,
+                            cause=err,
+                        )
                     recheck_groups = profile_access.resolve_user_groups(spawner, log=self.log)
                     try:
                         profile_access.resolve_authorized_profile_strict(
                             req_profile, self.all_profiles, recheck_groups, self.policies
                         )
                     except profile_access.ProfileAccessDenied as err:
-                        _emit_metric(namespace, "unauthorized", log=self.log)
-                        raise _ResizeHTTPError(403, "profile_not_authorized", _err_message(err)) from err
+                        _reject(
+                            403,
+                            "profile_not_authorized",
+                            _err_message(err),
+                            metric_result="unauthorized",
+                            action_val=action,
+                            pod_uid_val=req_pod_uid,
+                            from_profile=cur_profile,
+                            to_profile=target_slug,
+                            cause=err,
+                        )
 
                     prev_tuple = view["actual"]
                     new_op = {
@@ -2237,12 +2435,40 @@ class PodResizeRuntime:
                     # Guarded cancel: revalidate all strict preconditions on every retry.
                     ok_cancel, cancel_reason = validate_cancel_preconditions(pod_dict, resize_state)
                     if not ok_cancel:
-                        _emit_metric(namespace, "cancel_rejected", log=self.log)
-                        raise _ResizeHTTPError(409, "conflict", cancel_reason)
+                        _reject(
+                            409,
+                            "conflict",
+                            cancel_reason,
+                            metric_result="cancel_rejected",
+                            action_val=action,
+                            pod_uid_val=req_pod_uid,
+                            from_profile=cur_profile,
+                            to_profile=(prev_op_snapshot or {}).get("to"),
+                        )
 
                     if not getattr(spawner, "ready", False) or getattr(spawner, "pending", None):
-                        raise _ResizeHTTPError(409, "not_running", "Server stopped before cancel could run.")
-                    self.check_owner_approved(authenticator, owner_user)
+                        _reject(
+                            409,
+                            "not_running",
+                            "Server stopped before cancel could run.",
+                            action_val=action,
+                            pod_uid_val=req_pod_uid,
+                            from_profile=cur_profile,
+                            to_profile=(prev_op_snapshot or {}).get("to"),
+                        )
+                    try:
+                        self.check_owner_approved(authenticator, owner_user)
+                    except _ResizeHTTPError as err:
+                        _reject(
+                            err.status_code,
+                            err.reason,
+                            err.message,
+                            action_val=action,
+                            pod_uid_val=req_pod_uid,
+                            from_profile=cur_profile,
+                            to_profile=(prev_op_snapshot or {}).get("to"),
+                            cause=err,
+                        )
 
                     cur_op = resize_state["op"]
                     new_op = copy.deepcopy(cur_op)
@@ -2279,20 +2505,18 @@ class PodResizeRuntime:
                     if api_status in (400, 403, 404, 409, 422):
                         resize_state["op"] = copy.deepcopy(prev_op_snapshot)
                         _persist_spawner_state(spawner, db=db)
-                    _emit_metric(namespace, reason, log=self.log)
-                    self._audit(
-                        actor=actor_name,
-                        owner=owner_user.name,
-                        server=server_name,
-                        pod_uid=req_pod_uid,
-                        action=action,
+                    _reject(
+                        http_status,
+                        reason,
+                        msg,
+                        action_val=action,
+                        pod_uid_val=req_pod_uid,
                         from_profile=new_op.get("from"),
                         to_profile=new_op.get("to"),
                         prev=new_op.get("prev"),
                         target=patch_target,
-                        result=reason,
+                        cause=err,
                     )
-                    raise _ResizeHTTPError(http_status, reason, msg) from err
 
                 patched_dict = normalize_pod(patched_raw)
                 patched_gen = ((patched_dict or {}).get("metadata") or {}).get("generation")
@@ -2331,11 +2555,14 @@ class PodResizeRuntime:
                     view=view,
                 )
 
-            _emit_metric(namespace, "conflict", log=self.log)
-            raise _ResizeHTTPError(
+            _reject(
                 409,
                 "conflict",
                 "The pod changed repeatedly while applying your resize. Please try again.",
+                action_val=action,
+                pod_uid_val=req_pod_uid,
+                from_profile=cur_profile,
+                to_profile=target_slug or req_profile,
             )
 
     def _audit(
@@ -2344,8 +2571,8 @@ class PodResizeRuntime:
         actor: str,
         owner: str,
         server: str,
-        pod_uid: str,
-        action: str,
+        pod_uid: Any,
+        action: Any,
         from_profile: Any,
         to_profile: Any,
         prev: Any,
@@ -2354,16 +2581,17 @@ class PodResizeRuntime:
     ) -> None:
         if self.log is None:
             return
-        self.log.info(
+        log_fn = self.log.warning if result in _SECURITY_AUDIT_RESULTS else self.log.info
+        log_fn(
             "pod_resize_audit action=%s result=%s actor=%s owner=%s server=%r pod_uid=%s from=%s to=%s prev=%s target=%s",
-            action,
-            result,
-            actor,
-            owner,
-            server or "",
-            pod_uid,
-            from_profile,
-            to_profile,
+            _sanitize_log_token(action),
+            _sanitize_log_token(result),
+            _sanitize_log_token(actor),
+            _sanitize_log_token(owner),
+            _sanitize_log_token(server or "", max_len=64) if server else "",
+            _sanitize_log_token(pod_uid),
+            _sanitize_log_token(from_profile),
+            _sanitize_log_token(to_profile),
             _compact_tuple_str(prev),
             _compact_tuple_str(target),
         )
@@ -2431,18 +2659,44 @@ def make_api_handler(runtime: PodResizeRuntime):
 
         @needs_scope("servers")
         async def post(self, user_name: str, server_name: str = ""):
+            actor = getattr(self.current_user, "name", None) or "unknown"
             content_type = (self.request.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
             if content_type != "application/json":
+                _emit_metric("jupyter", "invalid_request", log=runtime.log)
+                runtime._audit(
+                    actor=actor,
+                    owner=user_name,
+                    server=server_name,
+                    pod_uid=None,
+                    action=None,
+                    from_profile=None,
+                    to_profile=None,
+                    prev=None,
+                    target=None,
+                    result="invalid_request",
+                )
                 self._write_resize_error(403, "invalid_request", "Content-Type must be application/json.")
                 return
             try:
                 body = self.get_json_body()
             except Exception:
+                _emit_metric("jupyter", "invalid_request", log=runtime.log)
+                runtime._audit(
+                    actor=actor,
+                    owner=user_name,
+                    server=server_name,
+                    pod_uid=None,
+                    action=None,
+                    from_profile=None,
+                    to_profile=None,
+                    prev=None,
+                    target=None,
+                    result="invalid_request",
+                )
                 self._write_resize_error(400, "invalid_request", "Invalid JSON body.")
                 return
 
             owner, spawner = self._get_owner_and_spawner(user_name, server_name)
-            actor = getattr(self.current_user, "name", None) or "unknown"
             try:
                 payload = await runtime.handle_post(
                     actor_name=actor,
@@ -2508,11 +2762,20 @@ def install(c: Any, get_config, *, log=None) -> PodResizeRuntime | None:
         log=log,
     )
 
-    log_incompatible_profile_pairs(
-        all_profiles,
-        **runtime._res_kwargs,
-        log=log,
-    )
+    def _emit_startup_logs(target_log) -> None:
+        if target_log is None:
+            return
+        log_incompatible_profile_pairs(
+            all_profiles,
+            **runtime._res_kwargs,
+            log=target_log,
+        )
+        target_log.info(
+            "pod_resize enabled profiles=%d gated=%s approval=%s",
+            len(all_profiles),
+            defaults["gated"],
+            approval_enabled,
+        )
 
     handler_cls = make_api_handler(runtime)
     existing_handlers = _get_cfg_attr(c.JupyterHub, "extra_handlers")
@@ -2525,11 +2788,22 @@ def install(c: Any, get_config, *, log=None) -> PodResizeRuntime | None:
     )
     c.JupyterHub.extra_handlers = handlers
 
-    if log is not None:
-        log.info(
-            "pod_resize enabled profiles=%d gated=%s approval=%s",
-            len(all_profiles),
-            defaults["gated"],
-            approval_enabled,
-        )
+    # Defer startup INFO logging until JupyterHub.init_spawners (after JupyterHub
+    # configures logging to INFO; during extraConfig execution app_log is still
+    # at WARNING and drops INFO lines).
+    try:
+        from jupyterhub.app import JupyterHub as _JH
+
+        orig_init_spawners = getattr(_JH.init_spawners, "_pod_resize_orig", _JH.init_spawners)
+
+        async def _init_spawners_with_pod_resize_log(self, *args, **kwargs):
+            result = await orig_init_spawners(self, *args, **kwargs)
+            _emit_startup_logs(getattr(self, "log", None) or log)
+            return result
+
+        _init_spawners_with_pod_resize_log._pod_resize_orig = orig_init_spawners
+        _JH.init_spawners = _init_spawners_with_pod_resize_log
+    except ImportError:
+        _emit_startup_logs(log)
+
     return runtime
