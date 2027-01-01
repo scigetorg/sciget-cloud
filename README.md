@@ -4,6 +4,8 @@ Open-source GitOps Kubernetes platform for deploying multi-user scientific
 computing, microscopy (WEBKNOSSOS), CVMFS software distribution, and
 JupyterHub desktop environments across Kubernetes infrastructures.
 
+Using a hosted workspace? [Start a session, find a workshop and return to your work](docs/getting-started.md).
+
 ## Architecture
 
 SciGet Cloud separates **reusable platform charts** (`scigetorg/sciget-cloud`,

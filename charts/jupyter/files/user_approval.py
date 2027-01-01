@@ -1037,6 +1037,10 @@ class ApprovalRuntime:
     def site_name(self):
         return str(self.config.get("siteName") or "SciGet").strip()
 
+    @property
+    def geoip_enabled(self):
+        return bool((self.config.get("geoIpUrl") or "").strip())
+
     async def geolocate(self, ip):
         result = {
             "ip": ip,
@@ -1046,7 +1050,7 @@ class ApprovalRuntime:
             "country_code": None,
             "location_source": "not-looked-up",
         }
-        template = self.config.get("geoIpUrl", "").strip()
+        template = (self.config.get("geoIpUrl") or "").strip()
         if not template or not ip or not public_ip(ip):
             return result
         try:
@@ -1074,7 +1078,8 @@ class ApprovalRuntime:
                 location_source=template.split("/", 3)[2],
             )
         except Exception as exc:
-            self.log.warning("Approval GeoIP lookup failed for %s: %s", ip, exc)
+            # Provider errors can include the full request URL, IP and API key.
+            self.log.warning("Approval GeoIP lookup failed (%s)", type(exc).__name__)
             result["location_source"] = "lookup-failed"
         return result
 
@@ -1172,11 +1177,35 @@ label{{display:block;font-weight:600;margin-top:1rem}} input,textarea{{box-sizin
 textarea{{min-height:9rem}} button,.button{{display:inline-block;margin-top:1rem;padding:.65rem 1rem;border:0;border-radius:5px;background:#2463a5;color:white;text-decoration:none;cursor:pointer}}
 .danger{{background:#a52a2a}} .muted{{color:#58636f}} .notice{{padding:.8rem;background:#eef5fc;border-left:4px solid #2463a5}}
 table{{border-collapse:collapse;width:100%;font-size:.9rem}} th,td{{border-bottom:1px solid #ddd;padding:.6rem;text-align:left;vertical-align:top}} form.inline{{display:inline}}
+.scigethub-support-note{{margin-top:2rem;padding-top:1rem;border-top:1px solid #ddd;overflow-wrap:anywhere}} summary{{cursor:pointer;color:#2463a5}}
+a:focus-visible,button:focus-visible,summary:focus-visible{{outline:3px solid #17202a;outline-offset:3px}}
 </style></head><body><main><h1>{html.escape(title)}</h1>{body}</main></body></html>"""
 
 
 def _field(value):
     return html.escape(str(value or ""), quote=True)
+
+
+_SUPPORT_FALLBACK = (
+    "Ask the person who invited you or your workspace administrator. "
+    "Tell them the username shown on this page."
+)
+
+
+def render_support_note(settings, log):
+    """Return the shared Hub support note as HTML, or plain guidance without it."""
+    try:
+        template = settings["jinja2_env_sync"].get_template("scigethub_macros.html")
+        macros = template.make_module(settings.get("template_vars") or {})
+        help_note = macros.render_support_note("Need help with your access request?", _SUPPORT_FALLBACK)
+        return str(help_note) + str(macros.privacy_link())
+    except Exception:
+        # Help must never stop someone from requesting access.
+        log.warning("Could not render the access request support note", exc_info=True)
+        return (
+            '<p class="scigethub-support-note">Need help with your access request? '
+            f"{html.escape(_SUPPORT_FALLBACK)}</p>"
+        )
 
 
 def install(c, get_config):
@@ -1300,19 +1329,30 @@ def install(c, get_config):
                 return
             if status == "banned":
                 raise web.HTTPError(403, "This account is banned. Contact the administrator.")
-            notice = ""
+            notice = (
+                '<p class="notice">Your account needs administrator approval before you can start a workspace. '
+                "Complete this form to request access.</p>"
+            )
             if status == "pending":
-                notice = '<p class="notice">Your request is pending review. You may update and resubmit it below.</p>'
+                notice = (
+                    '<p class="notice">Your request is pending review. You do not need to submit it again. '
+                    "Return to this page to check its status, or update your details below.</p>"
+                )
             elif status == "rejected":
                 notice = '<p class="notice">Your previous request was not approved. You may submit updated information.</p>'
+            location_notice = (
+                " The Hub sends your public IP address to a location service to estimate your city, region and country."
+                if self.approval.geoip_enabled else ""
+            )
             body = f"""{notice}<p>Signed in as <strong>@{_field(username)}</strong>. Tell us how you plan to use the shared research resources.</p>
 <form method="post">
 <input type="hidden" name="_xsrf" value="{_field(self.xsrf())}">
 <label>Contact email<input required type="email" maxlength="254" name="email" value="{_field(record and record.get('email'))}"></label>
 <label>University or organisation<input required maxlength="200" name="university" value="{_field(record and record.get('university'))}"></label>
 <label>Reason for access<textarea required maxlength="4000" name="reason">{_field(record and record.get('reason'))}</textarea></label>
-<p class="muted">To help review and prevent abuse, this request records your IP address and a city/region/country estimate from the configured GeoIP provider. It does not collect GPS coordinates.</p>
-<button type="submit">Submit request</button></form>"""
+<p class="muted">The Hub records your IP address to help administrators review requests and prevent abuse.{location_notice}</p>
+<button type="submit">Submit request</button></form>
+{render_support_note(self.settings, app_log)}"""
             self.finish(_page(f"Request {self.approval.site_name} access", body))
 
         @web.authenticated
@@ -1346,7 +1386,14 @@ def install(c, get_config):
                 message = "Your request was saved and is pending administrator review."
                 if should_notify and not delivered:
                     message += " The notification email failed, but the request is visible on the administrator review page."
-                self.finish(_page("Request received", f'<p class="notice">{html.escape(message)}</p><p><a class="button" href="{url_path_join(self.hub.base_url, "signup")}">View request status</a></p>'))
+                body = (
+                    f'<p class="notice">{html.escape(message)}</p>'
+                    f"<p>Signed in as <strong>@{_field(username)}</strong>. "
+                    "You can start a workspace once an administrator approves your request.</p>"
+                    f'<p><a class="button" href="{url_path_join(self.hub.base_url, "signup")}">View request status</a></p>'
+                    + render_support_note(self.settings, app_log)
+                )
+                self.finish(_page("Request received", body))
             except ApprovalError as exc:
                 raise web.HTTPError(400, str(exc))
 

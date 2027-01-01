@@ -1,12 +1,28 @@
 {{- $branding := default (dict) (((.Values.jupyterhub).custom).branding) -}}
+{{- if hasKey $branding "environmentGuide" -}}
+  {{- $guide := get $branding "environmentGuide" -}}
+  {{- if not (kindIs "map" $guide) -}}
+    {{- fail "jupyterhub.custom.branding.environmentGuide must map tasks to plain-text instructions" -}}
+  {{- end -}}
+  {{- range $task, $instruction := $guide -}}
+    {{- if or (not (trim $task)) (not (kindIs "string" $instruction)) (not (trim $instruction)) -}}
+      {{- fail "jupyterhub.custom.branding.environmentGuide requires a task and non-empty text for every entry" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 {{- $supportUrl := trim (toString (default "" (get $branding "supportUrl"))) -}}
 {{- $supportLabel := trim (toString (default "" (get $branding "supportLabel"))) -}}
 {{- $jinjaDelims := "(\\{\\{|\\}\\}|\\{%|%\\}|\\{#|#\\})" -}}
+{{- $httpsPattern := "^https://[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+(:[0-9]{1,5})?([/?#][^[:space:][:cntrl:]<>\"'\\\\]*)?$" -}}
+{{- $privacyUrl := trim (toString (default "" (get $branding "privacyUrl"))) -}}
+{{- if and $privacyUrl (or (not (regexMatch $httpsPattern $privacyUrl)) (regexMatch $jinjaDelims $privacyUrl)) -}}
+  {{- fail "jupyterhub.custom.branding.privacyUrl must be an HTTPS URL without credentials or template delimiters" -}}
+{{- end -}}
 {{- if $supportUrl -}}
   {{- if or (regexMatch "[[:cntrl:]]" $supportUrl) (regexMatch $jinjaDelims $supportUrl) -}}
     {{- fail (printf "jupyterhub.custom.branding.supportUrl contains invalid characters or template delimiters (got %q)" $supportUrl) -}}
   {{- end -}}
-  {{- $validHttps := regexMatch "^https://[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+(:[0-9]{1,5})?([/?#][^[:space:][:cntrl:]<>\"'\\\\]*)?$" $supportUrl -}}
+  {{- $validHttps := regexMatch $httpsPattern $supportUrl -}}
   {{- $validMailto := regexMatch "^mailto:[A-Za-z0-9._%+-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+(\\?[A-Za-z0-9._~=&%+-]*)?$" $supportUrl -}}
   {{- if and $validMailto (regexMatch "(?i)%0[ad]" $supportUrl) -}}
     {{- fail (printf "jupyterhub.custom.branding.supportUrl must not contain percent-encoded CR/LF in mailto: URLs (got %q)" $supportUrl) -}}
@@ -40,6 +56,7 @@ data:
   scigethub_vars.html: |
     {{ "{%" }} set scigethub_default_support_url = {{ $supportUrl | toJson }} {{ "%}" }}
     {{ "{%" }} set scigethub_default_support_label = {{ $supportLabel | toJson }} {{ "%}" }}
+    {{ "{%" }} set scigethub_default_privacy_url = {{ $privacyUrl | toJson }} {{ "%}" }}
   page.html: |
 {{ .Files.Get "files/branding/page.html" | indent 4 }}
   login.html: |
@@ -50,6 +67,8 @@ data:
 {{ .Files.Get "files/branding/404.html" | indent 4 }}
   home.html: |
 {{ .Files.Get "files/branding/home.html" | indent 4 }}
+  session_notice.html: |
+{{ .Files.Get "files/branding/session_notice.html" | indent 4 }}
   {{- range $view := list "scigethub_view" "admin" "token" "spawn" "spawn_pending" "stop_pending" "not_running" "oauth" "accept-share" "logout" }}
   {{ $view }}.html: |
 {{ $.Files.Get (printf "files/branding/%s.html" $view) | indent 4 }}

@@ -1,6 +1,5 @@
 {% extends "templates/error.html" %}
-{% import "scigethub_vars.html" as _scigethub_vars %}
-{% import "scigethub_macros.html" as _scigethub_macros %}
+{% import "scigethub_macros.html" as _scigethub_macros with context %}
 {% block title %}
   {%- if branding_enabled -%}
     {{ status_code | default("Error") }} — {{ branding_title | default("SciGetHub") }}
@@ -10,8 +9,6 @@
 {% endblock title %}
 {% block main %}
   {% if branding_enabled %}
-    {% set _raw_support_url = branding_support_url if branding_support_url is defined else _scigethub_vars.scigethub_default_support_url %}
-    {% set _raw_support_label = branding_support_label if branding_support_label is defined and branding_support_label else _scigethub_vars.scigethub_default_support_label %}
     <main class="container scigethub-page-container">
       <section class="scigethub-card scigethub-error-card" role="alert" aria-labelledby="scigethub-error-heading">
         {% block scigethub_error_badge %}
@@ -61,7 +58,7 @@
             <a class="btn btn-outline-contrast" href="{{ base_url }}login">Sign in</a>
           {% endif %}
         </div>
-        {{ _scigethub_macros.render_support_note(_raw_support_url, _raw_support_label, "Need assistance?") }}
+        {{ _scigethub_macros.render_support_note("Need assistance?") }}
       </section>
     </main>
   {% else %}

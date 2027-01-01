@@ -1,0 +1,28 @@
+{% macro save_location() -%}
+  {{ "in your home folder" if workspace_home_persistent | default(false) else "to persistent storage" }}
+{%- endmacro %}
+
+{% macro storage_note() -%}
+  {% if workspace_home_persistent | default(false) %}Files saved in your home folder survive a restart.
+  {% else %}Save files to persistent storage before restarting.
+  {% endif %}Restarting ends running kernels and terminals. Unsaved work may be lost.
+{%- endmacro %}
+
+{% macro stop_notice(server, named=false) %}
+  {# After a stop, Hub can return a database record for a named server. #}
+  {% set saved = server.state if server.state is mapping else {} %}
+  {% set reason = server.workspace_stop_reason | default(saved.get("workspace_stop_reason")) %}
+  {% if not server.active and reason in ("memory", "interrupted") %}
+    <div class="alert alert-warning text-start text-break mt-3" role="status">
+      {% if named %}<strong>{{ server.name | e }}</strong><br>{% endif %}
+      {% if reason == "memory" %}
+        <strong>Your last workspace ran out of memory.</strong>
+        Restart with fewer applications open. If this happens at startup, tell support which environment and size you chose.
+      {% else %}
+        <strong>Your last workspace stopped unexpectedly.</strong>
+        Start it again. If this repeats, contact support.
+      {% endif %}
+      <p class="mt-2 mb-0">{{ storage_note() }}</p>
+    </div>
+  {% endif %}
+{% endmacro %}

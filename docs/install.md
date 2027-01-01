@@ -172,17 +172,62 @@ and a workspace launch. Check notebook server cookies separately.
 
 ### Hub support and accessibility
 
-Set `jupyter.branding.supportUrl` and `jupyter.branding.supportLabel` in the
-private fleet values to give users a help link on sign-in, Home and error
-pages. Use an HTTPS help page or a `mailto:` address. Helm rejects invalid
-URLs. Leave the URL empty to show guidance under a keyboard-accessible
-help disclosure. Check that a configured destination works before signing in.
+The sign-in, access request, Home, Server Options and error pages share
+`jupyter.branding.supportUrl` and `jupyter.branding.supportLabel`. Use an
+HTTPS help page that works before sign-in or a monitored `mailto:` address.
+Helm rejects invalid URLs. Until you have verified the destination, leave
+the URL empty to use the built-in keyboard-accessible help.
 
-For an offline check, install the repository's JupyterHub test dependencies
-and Playwright, run `python3 -m playwright install --only-shell chromium`, then run
-`python3 charts/jupyter/tests/verify_interface.py`. The test uses the installed
-Hub templates and JavaScript with simulated API responses. After a rollout,
-check the configured sign-in methods and a real workspace separately.
+Set `jupyter.branding.privacyUrl` to the operator's public HTTPS privacy
+policy. Without a URL, sign-in still explains identity and cookie use. When
+access requests are enabled, the notice describes the information collected.
+If `geoIpUrl` is configured, sign-in and the request form also explain that
+the public IP address is sent to a location service when requesting access.
+Keep provider configuration and credentials in the private fleet.
+
+Use `jupyter.branding.environmentGuide` to add plain-text task instructions to
+**Help me choose an environment** on Server Options. The guide
+is public to everyone who sees the chooser. List only generally available
+environments. The guide never adds an option or grants access.
+
+For a site that includes AI Ready in Data Science, merge the following
+example into the existing private fleet values. Replace the example help
+address and use the existing Data Science key in place of `data-science`.
+Keep its pinned image, launch settings and default selection. Change only
+the image display label. Resource profile names can affect saved selections
+and access rules.
+
+```yaml
+jupyter:
+  branding:
+    supportUrl: https://help.example.org/workspaces
+    privacyUrl: https://help.example.org/privacy
+    supportLabel: Workspace help
+    environmentGuide:
+      AI Ready workshop: Choose Data Science (AI Ready) and open AI Ready Workshop in the Launcher.
+      Neuroimaging: Choose Neuroimaging and open Desktop.
+      Python or R: Choose Data Science (AI Ready).
+      Synthetic health records: Choose OMOP VRE and search Applications for OMOP Start Here.
+      Other software: Choose All Domains and browse Applications.
+notebookImages:
+  data-science:
+    displayName: Data Science (AI Ready)
+```
+
+For an offline check, install the [CI test dependencies](../.github/workflows/ci.yml)
+including JupyterHub 5.5.5, KubeSpawner 7.1.0 and Playwright. Run
+`python3 -m playwright install --only-shell chromium`, then
+`python3 charts/jupyter/tests/verify_interface.py` and
+`python3 scripts/test_jupyter_spawn_form.py`. The browser tests exercise
+the installed Hub and KubeSpawner forms and parse their submissions locally.
+
+After a rollout, follow [the researcher guide](getting-started.md) with an
+ordinary test account. Check the support link before and after sign-in.
+Confirm approval guidance matches the enabled providers. Choose an environment
+with the keyboard, change size and verify the summary, resulting image,
+resource limits and a notebook calculation. Stop and start again to check
+saved choices. To roll back, restore the previous platform revision and
+branding values. No user preference or storage migration is required.
 
 ### Notebook images and isolation
 

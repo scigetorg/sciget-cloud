@@ -40,7 +40,8 @@ jobs:
         run: python3 -m pip install pyyaml pytest pytest-asyncio kubernetes-asyncio aiohttp==3.14.5 tornado jinja2 jupyterhub==5.5.5 oauthenticator==17.4.0
       - name: Check Hub keyboard navigation and responsive layouts
         run: |
-          python3 -m pip install playwright==1.66.1
+          # Match the chart's Hub image so the real chooser and form parser run together.
+          python3 -m pip install playwright==1.66.1 jupyterhub-kubespawner==7.1.0
           python3 -m playwright install --only-shell chromium
           python3 charts/jupyter/tests/verify_interface.py
       - name: Build Helm chart dependencies from Chart.lock
@@ -86,6 +87,7 @@ jobs:
             images/home-image-csi/test_driver.py \
             images/tre-desktop/test/test_seal.py \
             scripts/test_glycin_policy.py \
+            scripts/test_jupyter_spawn_form.py \
             scripts/test_home_nfs.py \
             scripts/test_home_nfs_backup.py \
             tests

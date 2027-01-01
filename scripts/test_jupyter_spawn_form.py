@@ -37,6 +37,7 @@ def spawner_class():
 class SpawnFormTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.spawner = spawner_class()()
+        self.spawner.workspace_stop_reason = None
         self.spawner.profile_list = [{'display_name': 'Default Environment'}]
         self.spawner.user_options = {}
 
@@ -49,11 +50,17 @@ class SpawnFormTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.spawner.get_options_form(), '')
 
     async def test_oom_notice_still_requires_acknowledgement(self):
-        self.spawner._last_session_oom = True
+        self.spawner.workspace_stop_reason = 'memory'
         form = await self.spawner.get_options_form()
-        self.assertIn('Previous Session Ended Due to Out of Memory', form)
+        self.assertIn('Your last workspace ran out of memory.', form)
         self.assertNotIn('profile choices', form)
         self.assertNotIn('larger environment', form)
+
+    async def test_unconfirmed_stop_does_not_suggest_memory_is_the_cause(self):
+        self.spawner.workspace_stop_reason = 'interrupted'
+        form = await self.spawner.get_options_form()
+        self.assertIn('stopped unexpectedly', form)
+        self.assertNotIn('memory', form)
 
     async def test_storage_notice_is_retained_and_escaped(self):
         async def notice():

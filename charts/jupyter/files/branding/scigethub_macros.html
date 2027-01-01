@@ -27,7 +27,18 @@
     {%- endif -%}
   {%- endif -%}
 {%- endmacro -%}
-{%- macro render_support_note(raw_url, raw_label, prompt_text="Need help?", fallback="Ask your workspace administrator or the person who invited you for help.") -%}
+{%- macro privacy_link() -%}
+  {%- import "scigethub_vars.html" as defaults -%}
+  {%- set url = safe_support_url(branding_privacy_url | default(defaults.scigethub_default_privacy_url)) | trim -%}
+  {%- if url.startswith("https://") -%}
+    <a href="{{ url }}" rel="noopener noreferrer">Privacy policy</a>
+  {%- endif -%}
+{%- endmacro -%}
+
+{%- macro render_support_note(prompt_text="Need help?", fallback="Ask your workspace administrator or the person who invited you for help.") -%}
+  {%- import "scigethub_vars.html" as defaults -%}
+  {%- set raw_url = branding_support_url | default(defaults.scigethub_default_support_url) -%}
+  {%- set raw_label = branding_support_label | default(defaults.scigethub_default_support_label, true) -%}
   {%- set validated_url = safe_support_url(raw_url) | trim -%}
   {%- set label = (raw_label | default('', true) | string | trim) -%}
   {%- if validated_url -%}

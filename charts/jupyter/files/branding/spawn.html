@@ -1,3 +1,194 @@
 {% set scigethub_upstream = "templates/spawn.html" %}
 {% set scigethub_view_title = "Server options" %}
 {% extends "scigethub_view.html" %}
+{% import "scigethub_macros.html" as help with context %}
+{% import "session_notice.html" as session_info with context %}
+{% block heading %}
+  {{ super() }}
+  {% if branding_enabled %}
+    <div class="row justify-content-center mb-3">
+      <div class="col-md-8">
+        {% if spawner_options_form and 'id="kubespawner-profiles-list"' in spawner_options_form and '--image"' in spawner_options_form %}
+          <details class="scigethub-launch-guide">
+            <summary>Help me choose an environment</summary>
+            <p class="mt-2">Choose the software for your work under <strong>Notebook environment</strong>.
+              If you are in a workshop, use the environment and size in your workshop guide.</p>
+            {% if branding_environment_guide %}
+              <dl>
+                {% for task, instruction in branding_environment_guide.items() %}
+                  <dt>{{ task }}</dt>
+                  <dd>{{ instruction }}</dd>
+                {% endfor %}
+              </dl>
+            {% endif %}
+            <p>Start with the smallest size that fits your analysis. More memory helps with large datasets.
+              More CPUs help when your code can run in parallel.</p>
+            <p class="mb-0">Save your work {{ session_info.save_location() }}. To switch environments, stop your server
+              on Home and start again. Stopping ends running kernels and terminals.</p>
+          </details>
+        {% endif %}
+        {{ help.render_support_note("Need help starting your workspace?") }}
+      </div>
+    </div>
+  {% endif %}
+{% endblock heading %}
+{% block stylesheet %}
+  {{ super() }}
+  {% if branding_enabled %}
+    <style>
+      .scigethub-launch-guide { overflow-wrap: anywhere; }
+      .scigethub-launch-guide summary { color: var(--bs-link-color); cursor: pointer; }
+      .scigethub-launch-guide + .scigethub-support-note {
+        border: 0;
+        margin-top: .5rem;
+        padding: 0;
+        text-align: start;
+      }
+      /* KubeSpawner includes its stylesheet inside the form, after this block. */
+      #spawn_form #kubespawner-profiles-list .profile {
+        margin-bottom: .625rem;
+        padding: .75rem;
+        border: 1px solid var(--bs-border-color);
+        border-radius: .5rem;
+        cursor: pointer;
+      }
+      #spawn_form #kubespawner-profiles-list .radio {
+        padding: .15rem .75rem 0 0;
+      }
+      #kubespawner-profiles-list .profile input[type=radio] {
+        width: 1rem;
+        height: 1rem;
+      }
+      #kubespawner-profiles-list .profile > div:last-child {
+        min-width: 0;
+        width: 100%;
+        overflow-wrap: anywhere;
+      }
+      #spawn_form #kubespawner-profiles-list .profile:has(input[type=radio]:checked) {
+        border-color: var(--bs-primary);
+        background-color: var(--bs-tertiary-bg);
+      }
+      #kubespawner-profiles-list .profile h3 {
+        display: inline;
+        font-size: 1.125rem;
+        font-weight: 600;
+        margin-right: .65rem;
+      }
+      #kubespawner-profiles-list .profile h3 + p {
+        display: inline-block;
+        font-size: .9rem;
+        color: var(--bs-secondary-color);
+        margin: 0;
+      }
+      #spawn_form #kubespawner-profiles-list .profile .option {
+        margin-top: .5rem;
+        padding-bottom: 0;
+        font-size: .9rem;
+      }
+      #spawn_form #kubespawner-profiles-list .profile .option label {
+        flex-shrink: 0;
+      }
+      #kubespawner-profiles-list .profile select {
+        appearance: auto;
+        min-width: 0;
+        cursor: pointer;
+      }
+      #kubespawner-profiles-list :is(input, select):focus-visible,
+      .scigethub-launch-guide summary:focus-visible {
+        outline: 3px solid var(--bs-emphasis-color);
+        outline-offset: 3px;
+      }
+      @media (max-width: 575.98px) {
+        #spawn_form #kubespawner-profiles-list .profile .option {
+          flex-direction: column;
+          align-items: stretch;
+          gap: .25rem;
+        }
+      }
+    </style>
+  {% endif %}
+{% endblock stylesheet %}
+{% block script %}
+  {{ super() }}
+  {% if branding_enabled %}
+    <script>
+      // Run after KubeSpawner restores the saved row and triggers its own
+      // jQuery change events. Only native changes below express a selection.
+      $(function () {
+        const form = document.getElementById("spawn_form");
+        const list = form?.querySelector("#kubespawner-profiles-list");
+        const actions = form?.querySelector(".feedback-container");
+        if (!list || !actions) return;
+
+        const rows = Array.from(list.querySelectorAll(".js-profile-label"), label => ({
+          radio: label.querySelector('input[type="radio"][name="profile"]'),
+          image: label.querySelector("select.js-profile-option-select"),
+          title: label.querySelector("h3"),
+          description: label.querySelector("p")
+        }));
+        // Custom forms, extra options and free-text choices have their own
+        // rules. Never manufacture fields or change KubeSpawner's POST names.
+        if (!rows.length || list.querySelector(".js-other-input, option:disabled") ||
+            list.querySelectorAll("select").length !== rows.length ||
+            rows.some(({radio, image, title}) => !radio || !image || !title ||
+              radio.disabled || image.disabled ||
+              image.name !== "profile-option-" + radio.value + "--image")) return;
+
+        const preview = document.createElement("div");
+        preview.id = "scigethub-launch-preview";
+        preview.setAttribute("role", "status");
+        preview.setAttribute("aria-atomic", "true");
+        actions.before(preview);
+        for (const {radio, image, title} of rows) {
+          radio.required = true;
+          title.id ||= radio.id + "-title";
+          radio.setAttribute("aria-labelledby", title.id);
+          const label = image.labels[0];
+          if (label) {
+            label.id ||= image.id + "-label";
+            image.setAttribute("aria-labelledby", title.id + " " + label.id);
+          }
+        }
+
+        function refresh() {
+          const active = rows.find(row => row.radio.checked);
+          const choice = active?.image.selectedOptions[0];
+          for (const row of rows) {
+            row.image.required = row === active;
+            if (choice && row !== active) {
+              // Assigning an absent key clears the selection. A smaller
+              // catalogue must never substitute its default silently.
+              row.image.value = choice.value;
+            }
+          }
+          if (!choice) {
+            preview.className = "alert alert-warning text-break";
+            preview.textContent = active
+              ? "That environment is unavailable for this size. Choose another environment or size."
+              : "Your previous size is unavailable. Choose a size and environment to continue.";
+            return;
+          }
+          const heading = document.createElement("strong");
+          heading.textContent = "Ready to launch";
+          const summary = document.createElement("div");
+          summary.textContent = choice.label + " · " + active.title.textContent.trim();
+          preview.className = "alert alert-info text-break";
+          preview.replaceChildren(heading, summary, active.description?.textContent.trim() || "");
+        }
+
+        list.addEventListener("change", event => {
+          const row = rows.find(item => item.image === event.target);
+          if (row) row.radio.checked = true;
+          refresh();
+        });
+        // KubeSpawner checks the radio programmatically on dropdown clicks,
+        // even if the user keeps the current value. No radio change fires.
+        list.addEventListener("click", event => {
+          if (event.target.matches(".js-profile-option-select, .js-profile-option-label")) refresh();
+        });
+        window.addEventListener("pageshow", refresh);
+        refresh();
+      });
+    </script>
+  {% endif %}
+{% endblock script %}

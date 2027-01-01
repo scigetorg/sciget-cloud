@@ -1,21 +1,23 @@
 {% extends "templates/home.html" %}
-{% import "scigethub_vars.html" as _scigethub_vars %}
-{% import "scigethub_macros.html" as _scigethub_macros %}
+{% import "scigethub_macros.html" as _scigethub_macros with context %}
+{% import "session_notice.html" as session_info with context %}
 {% block title -%}
   {% if branding_enabled %}Home — {{ branding_title | default("SciGetHub") }}{% else %}{{ super() }}{% endif %}
 {%- endblock title %}
 {% block main %}
   {% if branding_enabled %}
     {% set _hub_title = branding_title | default("SciGetHub") %}
-    {% set _raw_support_url = branding_support_url if branding_support_url is defined else _scigethub_vars.scigethub_default_support_url %}
-    {% set _raw_support_label = branding_support_label if branding_support_label is defined and branding_support_label else _scigethub_vars.scigethub_default_support_label %}
     <main class="container scigethub-page-container">
       <section class="scigethub-card scigethub-home-card" aria-labelledby="scigethub-home-heading">
         <p class="scigethub-eyebrow">{{ _hub_title }}</p>
         <h1 id="scigethub-home-heading" class="scigethub-card-title">Your research workspace</h1>
-        <p class="scigethub-card-subtitle">
-          Manage your personal notebook server below. Start a session, open your running workspace, or stop your server when finished.
-        </p>
+        {{ session_info.stop_notice(default_server) }}
+        {% if default_server.workspace_launch | default("") %}
+          <p class="scigethub-card-subtitle text-break">
+            <strong id="workspace-launch-label">{{ "Started with" if default_server.active else "Last launch" }}</strong>
+            {{ default_server.workspace_launch | e }}
+          </p>
+        {% endif %}
         <div class="scigethub-home-actions">
           {% if default_server.active %}
             <button type="button" id="stop" class="btn btn-lg btn-danger">Stop My Server</button>
@@ -27,7 +29,44 @@
           </a>
         </div>
         {% include "pod_resize.html" %}
-        {{ _scigethub_macros.render_support_note(_raw_support_url, _raw_support_label, "Need help with your workspace?") }}
+        {% if workspace_starts_in_lab | default(false) %}
+          <details class="mt-3 text-start">
+            <summary>Run your first Python notebook</summary>
+            <ol class="mt-2 mb-0">
+              <li>Open your server. In JupyterLab, select <strong>+</strong> above the file browser to open the Launcher.</li>
+              <li>Choose a Python kernel under <strong>Notebook</strong>. Enter <code>6 * 7</code> in the first cell.</li>
+              <li>Press <kbd>Shift</kbd> + <kbd>Enter</kbd>. You should see <samp>42</samp>.
+                Save the notebook {{ session_info.save_location() }}.</li>
+            </ol>
+          </details>
+        {% endif %}
+        <details class="mt-3 text-start">
+          <summary>Saving work and switching environments</summary>
+          <p class="mt-2 mb-1">Save your work before stopping the server. To change environments,
+            stop your server, then start again and choose an environment.</p>
+          <p class="mb-1">{{ session_info.storage_note() }}</p>
+        </details>
+        {% if workspace_idle_interval | default("") %}
+          <p class="mt-2 mb-0 small">Idle servers can stop after {{ workspace_idle_interval }} without reported activity.</p>
+        {% endif %}
+        {% if webknossos_enabled or openmetadata_enabled %}
+          <details class="mt-3 text-start">
+            <summary>Access to connected applications</summary>
+            {% if webknossos_enabled %}
+              <p class="mt-2 mb-1"><strong>WEBKNOSSOS</strong> can open with an empty folder.
+                Ask the project owner to check your team membership and share the dataset with your team.</p>
+            {% endif %}
+            {% if openmetadata_enabled %}
+              <p class="mt-2 mb-1"><strong>OpenMetadata</strong> requires a verified email address.
+                If your sign-in provides only a username, ask which institutional account to use.</p>
+            {% endif %}
+            <p class="mb-0">When requesting access, include the application and project name.
+              Leave out passwords, tokens and research data.</p>
+          </details>
+          {{ _scigethub_macros.render_support_note("Need help or want to request access?") }}
+        {% else %}
+          {{ _scigethub_macros.render_support_note("Need help with your workspace?") }}
+        {% endif %}
       </section>
       {% if allow_named_servers %}
         <section class="scigethub-card scigethub-named-servers" aria-labelledby="scigethub-named-servers-heading">
@@ -63,7 +102,7 @@
                 </tr>
                 {% for spawner in named_spawners %}
                   <tr class="home-server-row" data-server-name="{{ spawner.name }}">
-                    <td>{{ spawner.name }}</td>
+                    <td>{{ spawner.name }}{{ session_info.stop_notice(spawner) }}</td>
                     <td>
                       <a class="server-link {% if not spawner.ready %}hidden{% endif %}"
                          href="{{ user.server_url(spawner.name) }}">{{ user.server_url(spawner.name) }}</a>
@@ -104,6 +143,14 @@
       {% endif %}
     </main>
   {% else %}
+    <div class="container">
+      {{ session_info.stop_notice(default_server) }}
+      {% if allow_named_servers %}
+        {% for spawner in user.all_spawners(include_default=False) %}
+          {{ session_info.stop_notice(spawner, named=true) }}
+        {% endfor %}
+      {% endif %}
+    </div>
     {{ super() }}
     <div class="container">
       {% include "pod_resize.html" %}
@@ -125,6 +172,8 @@
           if (!stop.classList.contains("hidden") && stop.style.display !== "none") return;
           observer.disconnect();
           var row = stop.closest(".home-server-row");
+          var launchLabel = document.getElementById("workspace-launch-label");
+          if (!row && launchLabel) launchLabel.textContent = "Last launch";
           var start = row ? row.querySelector(".start-server") : document.getElementById("start");
           if (hadFocus && start && (document.activeElement === stop || document.activeElement === document.body)) {
             start.focus();
@@ -137,6 +186,29 @@
           }));
         });
         observer.observe(stop, { attributeFilter: ["class", "style"] });
+      });
+      // The server can stop while Home is in a background tab. Refresh only
+      // on return and only when the Hub confirms that it has stopped.
+      async function checkRunningServer() {
+        var stop = document.getElementById("stop");
+        if (!stop || stop.disabled || !stop.getClientRects().length || document.hidden) return;
+        var headers = {};
+        var xsrf = window.jhdata && window.jhdata.xsrf_token;
+        if (xsrf) headers["X-XSRFToken"] = xsrf;
+        try {
+          var response = await fetch({{ (base_url ~ "api/user") | tojson }}, {
+            credentials: "same-origin", cache: "no-store", redirect: "error", headers: headers
+          });
+          if (!response.ok) return;
+          var user = await response.json();
+          if (user.servers && typeof user.servers === "object" && !Array.isArray(user.servers) &&
+              !Object.hasOwn(user.servers, "") && !stop.disabled &&
+              stop.getClientRects().length && !document.hidden) window.location.reload();
+        } catch (_) { /* A network error alone says nothing about the server. */ }
+      }
+      document.addEventListener("visibilitychange", checkRunningServer);
+      window.addEventListener("pageshow", function (event) {
+        if (event.persisted) checkRunningServer();
       });
     </script>
   {% endif %}

@@ -210,10 +210,10 @@ jupyterhub:
     dualAuthModuleSha256: "dd251c05f2f0"
     # Kept in sync with sha256(files/user_approval.py)[:12] (verified by unit
     # tests) so edits to user_approval.py update the Hub Secret and roll the Hub.
-    userApprovalModuleSha256: "d0327c2a5a7b"
+    userApprovalModuleSha256: "af8a3538803d"
     # Kept in sync with sha256 of files/branding.py + files/branding/* (verified
     # by unit tests) so branding edits update the Hub Secret and roll the Hub.
-    brandingAssetsSha256: "4fd1ff0e97ed"
+    brandingAssetsSha256: "7aff8147229b"
     # Kept in sync with sha256(files/pod_resize.py)[:12] (verified by unit
     # tests) so edits to pod_resize.py update the Hub Secret and roll the Hub.
     podResizeModuleSha256: "08e77d48a578"
@@ -226,6 +226,11 @@ jupyterhub:
       title: SciGetHub
       supportUrl: ""
       supportLabel: ""
+      # Public HTTPS page with the operator's privacy policy, if available.
+      privacyUrl: ""
+      # Public, plain-text recommendations for the environment chooser.
+      # Map each research task to the instructions for this site.
+      environmentGuide: {}
     homeResize:
       enabled: false
       thresholdPercent: 95
@@ -790,7 +795,9 @@ jupyterhub:
         class FriendlyKubeSpawner(KubeSpawner):
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
-                self._last_session_oom = False
+                self.workspace_stop_reason = None
+                self.workspace_launch = None
+                self._pending_launch = None
                 self._last_seen_oom_key = None
                 self._pod_resize_state = None
                 self._pending_pod_resize_profile = None
@@ -801,7 +808,11 @@ jupyterhub:
             def get_state(self):
                 """Save OOM and pod-resize state to JupyterHub database"""
                 state = super().get_state()
-                state['last_session_oom'] = getattr(self, '_last_session_oom', False)
+                state['workspace_stop_reason'] = self.workspace_stop_reason
+                if self.workspace_launch:
+                    state['workspace_launch'] = self.workspace_launch
+                # Older Hubs understand only the confirmed memory warning.
+                state['last_session_oom'] = self.workspace_stop_reason == "memory"
                 state['last_seen_oom_key'] = getattr(self, '_last_seen_oom_key', None)
                 pr_state = getattr(self, '_pod_resize_state', None)
                 if isinstance(pr_state, dict):
@@ -811,8 +822,16 @@ jupyterhub:
             def load_state(self, state):
                 """Restore OOM and pod-resize state from JupyterHub database"""
                 super().load_state(state)
-                self._last_session_oom = state.get('last_session_oom', False)
                 self._last_seen_oom_key = state.get('last_seen_oom_key')
+                reason = state.get('workspace_stop_reason')
+                if 'workspace_stop_reason' not in state and state.get('last_session_oom'):
+                    # Early releases also labelled any SIGKILL as OOM. The
+                    # persisted event key ends in :<reason>:<exit code>.
+                    key = str(self._last_seen_oom_key or '').rsplit(':', 2)
+                    reason = "memory" if len(key) == 3 and key[-2].lower() == "oomkilled" else "interrupted"
+                self.workspace_stop_reason = reason if reason in ("memory", "interrupted") else None
+                label = state.get('workspace_launch')
+                self.workspace_launch = label if isinstance(label, str) else None
                 raw_pr = state.get('pod_resize')
                 self._pod_resize_state = copy.deepcopy(raw_pr) if isinstance(raw_pr, dict) else None
 
@@ -821,10 +840,36 @@ jupyterhub:
                 super().clear_state()
                 self._pod_resize_state = None
                 self._pending_pod_resize_profile = None
+                self._pending_launch = None
+
+            def _launch_label(self, profile):
+                """Use only configured display labels, never image refs or free text."""
+                labels = []
+                image = (profile.get("profile_options") or {}).get("image") or {}
+                choices = image.get("choices") or {}
+                if choices and not self.user_options.get("image--unlisted-choice"):
+                    choice = self.user_options.get("image")
+                    selected = choices.get(choice) if choice else next(
+                        (v for v in choices.values() if v.get("default")), None
+                    )
+                    if selected:
+                        labels.append(selected.get("display_name"))
+                labels.append(profile.get("display_name"))
+                limits = (profile.get("kubespawner_override") or {}).get("extra_resource_limits") or {}
+                if isinstance(limits, dict) and limits.get("cpu") and limits.get("memory"):
+                    labels.append(f"{limits['cpu']} CPU / {limits['memory']} memory")
+                return " · ".join(v.strip() for v in labels if isinstance(v, str) and v.strip()) or None
 
             def _load_profile(self, slug, profile_list):
                 """Capture applied profile and static fingerprint for live pod resize"""
                 result = super()._load_profile(slug, profile_list)
+                profile = self._get_profile(slug, profile_list)
+                try:
+                    self._pending_launch = self._launch_label(profile)
+                except Exception:
+                    # An unusual custom form must never prevent a valid launch.
+                    self._pending_launch = None
+                    self.log.warning("Could not determine the workspace launch label", exc_info=True)
                 if not _POD_RESIZE_ENABLED:
                     return result
                 try:
@@ -832,7 +877,6 @@ jupyterhub:
                         sys.path.insert(0, "/opt/neurocloud")
                     from pod_resize import capture_spawn_profile_state, extract_spawn_defaults
 
-                    profile = self._get_profile(slug, profile_list)
                     defaults = extract_spawn_defaults(get_config)
                     self._pending_pod_resize_profile = capture_spawn_profile_state(
                         self,
@@ -859,8 +903,8 @@ jupyterhub:
                     self.log.warning(f"Could not emit OOM metric: {e}")
 
             async def _record_oom_from_pod_reflector(self):
-                """Record whether the notebook container terminated because of OOM"""
-                if getattr(self, '_last_session_oom', False) or not self.pod_name:
+                """Distinguish confirmed memory kills from other abrupt stops."""
+                if not self.pod_name:
                     return
 
                 await self._start_watching_pods()
@@ -884,11 +928,10 @@ jupyterhub:
                     exit_code = terminated.get("exitCode")
                     reason = terminated.get("reason") or ''
 
-                    # Exit code 137 alone is any SIGKILL, which includes a
-                    # stop that outlasts the pod's grace period.
-                    is_oom = 'oom' in reason.lower()
+                    # Exit 137 also occurs after a forced shutdown.
+                    is_oom = reason.lower() == 'oomkilled'
 
-                    if is_oom:
+                    if is_oom or exit_code == 137:
                         oom_key = (
                             f"{self.pod_name}:"
                             f"{container.get('restartCount', 0)}:"
@@ -899,14 +942,14 @@ jupyterhub:
                         if oom_key == getattr(self, '_last_seen_oom_key', None):
                             return
 
-                        self.log.warning(
-                            f"User {self.user.name} pod was OOM killed. "
-                            f"Reason: {reason}, Exit code: {exit_code}, "
-                            f"Source: {termination_source}"
-                        )
                         self._last_seen_oom_key = oom_key
-                        self._last_session_oom = True
-                        self._emit_oom_metric(container, reason, exit_code)
+                        self.workspace_stop_reason = "memory" if is_oom else "interrupted"
+                        self.log.warning(
+                            f"Notebook stopped abruptly. Reason: {reason}, "
+                            f"Exit code: {exit_code}, Source: {termination_source}"
+                        )
+                        if is_oom:
+                            self._emit_oom_metric(container, reason, exit_code)
                     return
 
             async def poll(self):
@@ -1022,21 +1065,19 @@ jupyterhub:
                     base_form = await super().get_options_form()
                 warnings = []
 
-                if getattr(self, '_last_session_oom', False):
-                    warnings.append('''
-                    <div style="
-                        background-color: #fff3cd;
-                        border: 1px solid #ffc107;
-                        border-radius: 4px;
-                        color: #856404;
-                        padding: 12px 20px;
-                        margin-bottom: 20px;
-                    ">
-                        <strong>Previous Session Ended Due to Out of Memory</strong><br>
-                        Your last session was terminated because it exceeded the available memory limit.
-                        Close unused applications or reduce the amount of data loaded into memory.
-                    </div>
-                    ''')
+                if self.workspace_stop_reason == "memory":
+                    warnings.append(
+                        '<div class="alert alert-warning" role="status">'
+                        '<strong>Your last workspace ran out of memory.</strong> '
+                        'Restart with fewer applications open. If it happens at startup, '
+                        'report the environment and size to support.</div>'
+                    )
+                elif self.workspace_stop_reason == "interrupted":
+                    warnings.append(
+                        '<div class="alert alert-warning" role="status">'
+                        '<strong>Your last workspace stopped unexpectedly.</strong> '
+                        'Try starting it again. If this repeats, contact support.</div>'
+                    )
 
                 notice = await self._home_resize_notice()
                 if notice:
@@ -1066,10 +1107,11 @@ jupyterhub:
                 """Start the server and clear one-shot warning flags"""
                 if _home_nfs_is_pilot(self):
                     self.storage_pvc_ensure = False
-                # Clear the OOM flag so it only shows once
-                self._last_session_oom = False
                 self._pod_resize_state = None
                 result = await super().start(*args, **kwargs)
+                # Keep recovery guidance visible if a new launch fails.
+                self.workspace_stop_reason = None
+                self.workspace_launch = getattr(self, '_pending_launch', None)
                 pending_pr = getattr(self, '_pending_pod_resize_profile', None)
                 pod_uid = getattr(self, 'pod_id', None)
                 if isinstance(pending_pr, dict) and isinstance(pod_uid, str) and pod_uid:

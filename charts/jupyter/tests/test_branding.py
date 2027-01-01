@@ -264,6 +264,18 @@ def make_traitlets_config(**jh_attrs):
 
 
 class BrandingInstallTest(unittest.TestCase):
+    def test_idle_time_and_storage_hint_follow_hub_configuration(self):
+        c = make_traitlets_config()
+        for enabled, timeout, text in ((True, 10800, "3 hours"), (True, 60, "1 minute"),
+                                      (False, 600, ""), (True, -1, ""), (True, True, "")):
+            cfg = {"cull": {"enabled": enabled, "timeout": timeout}, "singleuser.storage.type": "dynamic"}
+            branding.install(c, cfg.get, assets_dir=str(BRANDING_DIR))
+            variables = c.JupyterHub["template_vars"]
+            self.assertEqual(variables["workspace_idle_interval"], text)
+            self.assertTrue(variables["workspace_home_persistent"])
+        branding.install(c, {}.get, assets_dir=str(BRANDING_DIR))
+        self.assertFalse(c.JupyterHub["template_vars"]["workspace_home_persistent"])
+
     def test_defaults_enable_scigethub_branding_with_traitlets_config(self):
         c = make_traitlets_config()
         branding.install(c, lambda key, default=None: default, assets_dir=str(BRANDING_DIR))
@@ -274,6 +286,7 @@ class BrandingInstallTest(unittest.TestCase):
         self.assertIs(tvars["branding_enabled"], True)
         self.assertIs(tvars["branding_custom_logo"], False)
         self.assertEqual(tvars["branding_title"], "SciGetHub")
+        self.assertEqual(tvars["branding_environment_guide"], {})
         # Idempotent second call must keep branding_custom_logo False for the default logo
         branding.install(c, lambda key, default=None: default, assets_dir=str(BRANDING_DIR))
         self.assertIs(c.JupyterHub["template_vars"]["branding_custom_logo"], False)
@@ -284,6 +297,31 @@ class BrandingInstallTest(unittest.TestCase):
             tvars["branding_favicon_href"].split(",", 1)[1]
         )
         self.assertEqual(decoded_favicon, (BRANDING_DIR / "scigethub-favicon.svg").read_bytes())
+
+    def test_workspace_guidance_follows_site_configuration(self):
+        c = make_traitlets_config()
+        for lab, enabled in (("/lab", True), ("/lab/", True), ("/custom", False)):
+            config = {"singleuser.defaultUrl": lab, "custom.webknossosOAuth": {"enabled": enabled},
+                      "custom.openmetadataOAuth": {"enabled": not enabled}}
+            branding.install(c, config.get, assets_dir=str(BRANDING_DIR))
+            variables = c.JupyterHub.template_vars
+            self.assertIs(variables["workspace_starts_in_lab"], enabled)
+            self.assertIs(variables["webknossos_enabled"], enabled)
+            self.assertIs(variables["openmetadata_enabled"], not enabled)
+
+    def test_site_guide_is_only_passed_to_branded_views(self):
+        c = make_traitlets_config()
+        guide = {"Learn Python": "Choose Data Science.", "Run a study": "Choose Research."}
+        for enabled in (True, False):
+            branding.install(
+                c, lambda key, default: {"enabled": enabled, "environmentGuide": guide},
+                assets_dir=str(BRANDING_DIR),
+            )
+            variables = c.JupyterHub["template_vars"]
+            if enabled:
+                self.assertEqual(variables["branding_environment_guide"], guide)
+            else:
+                self.assertNotIn("branding_environment_guide", variables)
 
     def test_preserves_existing_template_paths_vars_and_custom_logo(self):
         c = make_namespace_config(
@@ -663,6 +701,49 @@ class BrandingTemplatesTest(unittest.TestCase):
         self.assertIn('data-server-name="gpu-1"', html)
         self.assertIn('require(["home"])', html)
 
+    def test_home_only_shows_saved_stop_reason_while_inactive(self):
+        for branded in (True, False):
+            for reason, expected in (("memory", "ran out of memory"), ("interrupted", "stopped unexpectedly")):
+                server = types.SimpleNamespace(
+                    active=False, workspace_stop_reason=reason, workspace_launch="Lab <unsafe>",
+                )
+                context = dict(branding_enabled=branded, default_server=server, url="/hub/spawn/",
+                               workspace_home_persistent=True, workspace_idle_interval="3 hours")
+                for _ in range(2):
+                    html = self._render_template("home.html", **context)
+                    self.assertIn(expected, html)
+                    self.assertIn("Files saved in your home folder survive", html)
+                    if reason == "interrupted":
+                        self.assertNotIn("ran out of memory", html)
+                    if branded:
+                        self.assertIn("Last launch", html)
+                        self.assertIn("Lab &lt;unsafe&gt;", html)
+                        self.assertIn("3 hours without reported activity", html)
+                server.active = True
+                html = self._render_template("home.html", **context)
+                self.assertNotIn(expected, html)
+                if branded:
+                    self.assertIn("Started with", html)
+
+    def test_named_workspace_notice_does_not_change_default_server_state(self):
+        named = types.SimpleNamespace(name="one", ready=False, active=False, last_activity=None,
+                                      workspace_stop_reason="interrupted")
+        # Hub 5.5.5 User.all_spawners yields ORM rows for stopped named
+        # servers once their high-level spawners are no longer in memory.
+        row = types.SimpleNamespace(name="two", ready=False, active=False, last_activity=None,
+                                    state={"workspace_stop_reason": "memory"})
+        user = types.SimpleNamespace(name="researcher", all_spawners=lambda **kw: [named, row],
+                                     server_url=lambda name: f"/user/researcher/{name}/")
+        for branded in (True, False):
+            html = self._render_template("home.html", branding_enabled=branded, allow_named_servers=True,
+                                        named_server_limit_per_user=2,
+                                        user=user, default_server=types.SimpleNamespace(active=True),
+                                        url="/user/researcher/")
+            self.assertEqual(html.count("stopped unexpectedly"), 1)
+            self.assertEqual(html.count("ran out of memory"), 1)
+            self.assertNotIn("Files saved in your home folder survive", html)
+            self.assertIn('id="stop"', html)
+
     def test_branded_pages_identify_the_view_without_changing_upstream_actions(self):
         views = (
             ("admin", "Administration", "react-admin-hook", {}),
@@ -841,12 +922,23 @@ class BrandingChartWiringTest(unittest.TestCase):
         expected_keys = {p.name for p in BRANDING_DIR.iterdir()}
         self.assertEqual(set(cm["data"].keys()), expected_keys)
 
+        guide_field = "jupyterhub.custom.branding.environmentGuide="
+        guide = render_branding("--set-json", guide_field + '{"Python":"Choose Science."}')
+        self.assertEqual(guide.returncode, 0, guide.stderr)
+        for invalid in ('["a","b"]', '{"Python":" "}', '{" ":"Science"}', '{"Python":{"html":true}}'):
+            with self.subTest(guide=invalid):
+                result = render_branding("--set-json", guide_field + invalid)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("environmentGuide", result.stderr)
+
         # Valid https:// + custom label propagates into scigethub_vars.html and renders via Jinja2
         res_https = render_branding(
             "--set",
             "jupyterhub.custom.branding.supportUrl=https://docs.example.org/support?ref=login",
             "--set",
             "jupyterhub.custom.branding.supportLabel=Support Desk",
+            "--set",
+            "jupyterhub.custom.branding.privacyUrl=https://docs.example.org/privacy",
         )
         self.assertEqual(res_https.returncode, 0, res_https.stderr)
         cm_https = yaml.safe_load(res_https.stdout)
@@ -869,6 +961,7 @@ class BrandingChartWiringTest(unittest.TestCase):
             )
             self.assertIn('href="https://docs.example.org/support?ref=login"', rendered)
             self.assertIn("Support Desk", rendered)
+            self.assertIn('href="https://docs.example.org/privacy"', rendered)
 
         # Valid mailto: URL (with safe query) succeeds
         res_mailto = render_branding("--set", "jupyterhub.custom.branding.supportUrl=mailto:support@example.org?subject=Login%20Help")
@@ -876,6 +969,9 @@ class BrandingChartWiringTest(unittest.TestCase):
 
         # Unsafe supportUrl, encoded CRLF in mailto:, and template injection values must fail Helm rendering
         for bad_set in (
+            "jupyterhub.custom.branding.privacyUrl=mailto:privacy@example.org",
+            "jupyterhub.custom.branding.privacyUrl=https://user:pass@example.org",
+            "jupyterhub.custom.branding.privacyUrl=https://docs.example.org/{{token}}",
             "jupyterhub.custom.branding.supportUrl=javascript:alert(1)",
             "jupyterhub.custom.branding.supportUrl=http://insecure.example.org",
             "jupyterhub.custom.branding.supportUrl=data:text/html,hi",

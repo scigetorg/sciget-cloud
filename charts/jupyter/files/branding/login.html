@@ -1,6 +1,5 @@
 {% extends "templates/login.html" %}
-{% import "scigethub_vars.html" as _scigethub_vars %}
-{% import "scigethub_macros.html" as _scigethub_macros %}
+{% import "scigethub_macros.html" as _scigethub_macros with context %}
 {% block title -%}
   {% if branding_enabled %}Sign in — {{ branding_title | default("SciGetHub") }}{% else %}{{ super() }}{% endif %}
 {%- endblock title %}
@@ -10,22 +9,39 @@
 {% block login_container %}
   {% if branding_enabled %}
     {% set _hub_title = branding_title | default("SciGetHub") %}
-    {% set _raw_support_url = branding_support_url if branding_support_url is defined else _scigethub_vars.scigethub_default_support_url %}
-    {% set _raw_support_label = branding_support_label if branding_support_label is defined and branding_support_label else _scigethub_vars.scigethub_default_support_label %}
     <section class="scigethub-card scigethub-login-card" aria-labelledby="scigethub-login-heading">
       <div class="scigethub-login-header">
         <p class="scigethub-eyebrow">Welcome to {{ _hub_title }}</p>
         <h1 id="scigethub-login-heading" class="scigethub-card-title">Sign in to your research workspace</h1>
         <p class="scigethub-card-subtitle">
-          Choose a sign-in method below to launch your cloud notebooks and analysis environment.
+          Returning? Use the same sign-in method to find your files.
         </p>
       </div>
+      {# Only the approval module sets approval_runtime. Keep this notice ahead of
+         the provider buttons so it is read before a sign-in starts. #}
+      {% set _approval_enabled = authenticator is defined and authenticator.approval_runtime %}
+      {% set _has_github = custom_html and 'Sign in with GitHub' in custom_html %}
+      {% set _has_orcid = custom_html and 'Sign in with ORCID' in custom_html %}
+      {% set _has_aaf = custom_html and 'Sign in with AAF' in custom_html %}
+      {% if _approval_enabled and (_has_github or (not custom_html and login_service == 'GitHub')) %}
+        <div id="scigethub-approval-notice" class="alert alert-info text-start small" role="note" aria-labelledby="scigethub-approval-heading">
+          <h2 id="scigethub-approval-heading" class="h6 mb-1">New here with GitHub{% if _has_orcid %} or ORCID{% endif %}?</h2>
+          <p class="mb-0">Sign in and request access. An administrator must approve your request before you can start.{% if _has_aaf %} AAF sign-in does not need this approval.{% endif %}</p>
+        </div>
+      {% endif %}
       <div class="scigethub-login-actions">
         {{ super() }}
       </div>
-      {% set _has_aaf = custom_html and ('AAF' in custom_html) %}
-      {% set _has_github = custom_html and ('GitHub' in custom_html) %}
-      {% set _has_orcid = custom_html and ('ORCID' in custom_html) %}
+      <p class="small mt-3 mb-0 text-start">
+        The Hub uses your sign-in identity to find your workspace and cookies to keep you signed in.
+        {% if _approval_enabled and (_has_github or _has_orcid or (not custom_html and login_service == 'GitHub')) %}
+          If you request access, administrators can review your contact details, organisation, reason for access and IP address.
+          {% if authenticator.approval_runtime.geoip_enabled | default(false) %}
+            The Hub sends your public IP address to a location service to estimate your city, region and country.
+          {% endif %}
+        {% endif %}
+        {{ _scigethub_macros.privacy_link() }}
+      </p>
       {% set _provider_count = (1 if _has_aaf else 0) + (1 if _has_github else 0) + (1 if _has_orcid else 0) %}
       {% if _provider_count > 0 %}
         <div class="scigethub-login-guidance{% if _provider_count == 1 %} scigethub-login-guidance-single{% endif %}" aria-label="Sign-in options">
@@ -38,7 +54,7 @@
           {% if _has_github %}
             <div class="scigethub-guidance-item">
               <h2>GitHub sign-in</h2>
-              <p>Use a GitHub account if you are an external collaborator or do not have institutional federation access (account approval may be required).</p>
+              <p>Use a GitHub account if you are an external collaborator or do not have institutional federation access (administrator approval {{ "is" if _approval_enabled else "may be" }} required).</p>
             </div>
           {% endif %}
           {% if _has_orcid %}
@@ -49,7 +65,7 @@
           {% endif %}
         </div>
       {% endif %}
-      {{ _scigethub_macros.render_support_note(_raw_support_url, _raw_support_label, "Need help signing in?", "Use the same sign-in method you used when you requested access. If you are waiting for approval, ask the person who invited you for an update.") }}
+      {{ _scigethub_macros.render_support_note("Need help signing in?", "Use the same sign-in method you used when you requested access. If you are waiting for approval, ask the person who invited you for an update.") }}
     </section>
   {% else %}
     {{ super() }}

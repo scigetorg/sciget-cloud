@@ -1,8 +1,16 @@
 # AI Ready notebook sessions
 
-Play Australia offers Neurodesktop, the SciDesktop flavours, and Intersect
-Australia's AI Ready workshop image. Each environment has three CPU-only
-resource choices. [AI Ready workshop stack](https://github.com/IntersectAustralia/ai-ready-containers)
+On Play Australia, choose **Data Science (AI Ready)**, then **AI Ready Workshop** in
+the JupyterLab Launcher. See [Start a research workspace](../getting-started.md)
+for sign-in, the first notebook and returning to a session.
+
+The rest of this runbook describes the optional standalone
+[AI Ready workshop stack](https://github.com/IntersectAustralia/ai-ready-containers)
+built from `images/ai-ready`. Its startup hooks, service configuration and
+default page apply to that image. Confirm the deployed image before changing
+a workshop embedded in a SciDesktop environment.
+
+Example CPU-only profiles for the standalone image follow.
 
 | Profile | CPU limit | RAM limit | CPU request | RAM request |
 | --- | --- | --- | --- | --- |
@@ -10,17 +18,17 @@ resource choices. [AI Ready workshop stack](https://github.com/IntersectAustrali
 | Medium | 8 | 16G | 4 | 16G |
 | Large | 16 | 32G | 8 | 32G |
 
-All sizes retain the FUSE device, a 3Gi ephemeral-storage limit, and scheduling
-on Magnum's `app-worker-200g` node group. These are total session limits, including
-AI Ready's background services. Medium is a useful starting point for workshop
+The limits apply to the whole session, including AI Ready's background
+services. Medium is a useful starting point for workshop
 DAGs that train models while JupyterLab is in use. Airflow runs one task at a
 time and permits one active run per DAG to bound background memory use.
 
 ## Choose an environment
 
 On the server options page, select a resource profile and its **Notebook
-environment**. Neurodesktop remains the default. Stop your running server
-before choosing another environment or size. Each environment mounts your
+environment**. The default is configured by the site. Save your work and
+stop your running server before choosing another environment. For a size
+change, check **Resources** on Home for live resize options. Each environment mounts your
 home at `/home/jovyan`. SciDesktop flavours open JupyterLab. Select **Desktop**
 in the Launcher to open the browser desktop. The first launch on a worker
 can take longer while the worker pulls and unpacks the image.

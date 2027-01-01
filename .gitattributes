@@ -4,3 +4,8 @@
 
 # Forcing UNIX LF line endings for shell scripts
 *.sh text eol=lf
+
+# The Hub rollout hashes cover the literal bytes mounted by Helm.
+charts/jupyter/files/branding.py text eol=lf
+charts/jupyter/files/branding/* text eol=lf
+charts/jupyter/files/user_approval.py text eol=lf

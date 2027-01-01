@@ -48,11 +48,16 @@ def _load_start_module():
         sys.modules["psycopg2.sql"] = pg_sql
         stubbed.extend(["psycopg2", "psycopg2.sql"])
 
-    path = Path(__file__).resolve().parents[1] / "images/ai-ready/start.py"
-    spec = importlib.util.spec_from_file_location("ai_ready_start", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    try:
+        path = Path(__file__).resolve().parents[1] / "images/ai-ready/start.py"
+        spec = importlib.util.spec_from_file_location("ai_ready_start", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        # The launcher retains its imports. Later Hub tests need the real packages.
+        for name in stubbed:
+            sys.modules.pop(name, None)
 
 
 start = _load_start_module()

@@ -11,12 +11,12 @@ pod that timed out while starting.
 
 ## Default notebook environment
 
-play-australia offers Small (4 CPUs, 8G RAM), Medium (8 CPUs, 16G RAM), and
-Large (16 CPUs, 32G RAM), with Neurodesktop or the full AI Ready stack at each
-size. Small remains the default, requesting 2 CPUs and 8G RAM. The FUSE device
-and 10Gi ephemeral-storage limit are retained. See
-[AI Ready notebook sessions](runbooks/ai-ready-notebooks.md) for image selection,
-service isolation, persistence, and validation.
+The site configures sizes and notebook environments independently. Check
+the effective profile and image choice when investigating a failed launch.
+On Play Australia the AI Ready workshop is available under **Data Science (AI Ready)**.
+See [Start a research workspace](getting-started.md) for the user journey
+and [AI Ready notebook sessions](runbooks/ai-ready-notebooks.md) for the
+standalone image.
 
 With exactly one static profile and no profile suboptions, the spawner skips
 the profile chooser and starts that environment automatically. Saved choices for retired profiles fall back to the only environment.

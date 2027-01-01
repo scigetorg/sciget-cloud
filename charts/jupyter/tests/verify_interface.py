@@ -1,6 +1,6 @@
 """Offline keyboard and layout checks with the installed Hub UI.
 
-Run with the repository's JupyterHub test dependencies, Playwright and Chromium.
+Run with the pinned JupyterHub, KubeSpawner, Playwright and Chromium.
 All requests are fulfilled locally. The server and account records are fixtures.
 """
 
@@ -8,16 +8,37 @@ import datetime
 import pathlib
 import types
 import unittest
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 import jinja2
 from jupyterhub._data import DATA_FILES_PATH
+from kubespawner import KubeSpawner
 from playwright.sync_api import expect, sync_playwright
+from tornado.httputil import parse_body_arguments
 
 
 CHART = pathlib.Path(__file__).resolve().parents[1]
 HUB = pathlib.Path(DATA_FILES_PATH)
 ORIGIN = "https://hub.example.invalid"
+
+
+def launch_profiles():
+    """Same shape as the apps chart, with release keys and a long label."""
+    choices = {
+        "general": {"display_name": "All Domains", "default": True},
+        "omop": {"display_name": "OMOP VRE"},
+        "science": {"display_name": "Data Science (includes AI Ready workshop)"},
+        "science-v1": {"display_name": "Data Science v1"},
+        **{f"domain-{n}": {"display_name": f"Domain {n}"} for n in range(10)},
+    }
+    return [
+        dict(slug=size, display_name=size.title(),
+             description=f"Resource limits: CPU {cpu}, Memory {2 * cpu}G.",
+             profile_options={"image": {"display_name": "Notebook environment",
+                                        "choices": choices.copy()}})
+        for size, cpu in [("small", 4), ("medium", 8), ("large", 16)]
+    ]
 
 
 class HubInterface(unittest.TestCase):
@@ -29,11 +50,14 @@ class HubInterface(unittest.TestCase):
         cls.addClassCleanup(cls.browser.close)
 
     def setUp(self):
-        self.page = self.browser.new_page(viewport={"width": 390, "height": 844})
-        self.addCleanup(self.page.close)
-        self.page.route("**/*", self.respond)
         self.requests = []
         self.errors = []
+        self.open_page()
+
+    def open_page(self, **options):
+        self.page = self.browser.new_page(viewport={"width": 390, "height": 844}, **options)
+        self.addCleanup(self.page.close)
+        self.page.route("**/*", self.respond)
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
 
     def tearDown(self):
@@ -70,10 +94,13 @@ class HubInterface(unittest.TestCase):
             if route.request.method == "DELETE":
                 return route.fulfill(status=204)
         if path == self.path:
+            if route.request.method == "POST":
+                return route.fulfill(status=204)
             return route.fulfill(content_type="text/html", body=self.html)
         return route.fulfill(status=404)
 
-    def render(self, page, tre=False, named=False, login_service="Example", resize=True, custom_html=""):
+    def render(self, page, tre=False, named=False, login_service="Example", resize=True, custom_html="",
+               **overrides):
         templates = CHART.parent / "tre/files" if tre else CHART / "files/branding"
         env = jinja2.Environment(
             loader=jinja2.FileSystemLoader([templates, HUB / "templates", HUB]),
@@ -89,7 +116,7 @@ class HubInterface(unittest.TestCase):
         )
         now = datetime.datetime(2025, 1, 1)
         self.path = "/hub/" + page
-        self.html = env.get_template(page + ".html").render(
+        context = dict(
             static_url=lambda name, **_: "/hub/static/" + name,
             base_url="/hub/", prefix="/", user=None if page in ("login", "404") else user,
             default_server=types.SimpleNamespace(active=True), url="/user/researcher/",
@@ -111,7 +138,28 @@ class HubInterface(unittest.TestCase):
             oauth_clients=[dict(token_id="two", tokens=[{"scopes": ["self"]}],
                                 description="Example application", last_activity=None, created=now)],
         )
+        self.html = env.get_template(page + ".html").render({**context, **overrides})
         self.page.goto(ORIGIN + self.path)
+
+    def chooser(self, profiles=None, saved=None, **options):
+        # Keep KubeSpawner's actual template, defaults, saved selections and
+        # parser. Only cluster calls are stubbed, even on a configured machine.
+        with patch("kubespawner.spawner.load_config"), patch("kubespawner.spawner.shared_client"):
+            self.spawner = KubeSpawner(_mock=True, profile_list=profiles or launch_profiles(),
+                                       user_options=saved or {})
+        self.render("spawn", spawner_options_form=self.spawner.options_form,
+                    url="/hub/spawn?next=%2Fhub%2Fhome", **options)
+        self.form = self.page.locator("#spawn_form")
+        self.summary = self.form.locator("#scigethub-launch-preview")
+
+    def submit_chooser(self):
+        with self.page.expect_request(lambda req: req.method == "POST") as posted:
+            self.form.get_by_role("button", name="Start").press("Enter")
+        request = posted.value
+        self.assertEqual(request.url, ORIGIN + "/hub/spawn?next=%2Fhub%2Fhome")
+        values = {}
+        parse_body_arguments(request.headers["content-type"], request.post_data_buffer, values, {})
+        return self.spawner.options_from_form({k: [v.decode() for v in vs] for k, vs in values.items()})
 
     def check_width(self, width):
         self.page.set_viewport_size({"width": width, "height": 844})
@@ -133,6 +181,73 @@ class HubInterface(unittest.TestCase):
             ("POST", "/hub/api/users/researcher/server/resources"),
             ("DELETE", "/hub/api/users/researcher/server"),
         ])
+
+    def test_first_notebook_walkthrough_is_specific_to_lab(self):
+        title = "Run your first Python notebook"
+        self.render("home", resize=False, workspace_starts_in_lab=False)
+        expect(self.page.get_by_text(title)).to_have_count(0)
+        self.render("home", resize=False, workspace_starts_in_lab=True)
+        self.page.get_by_text(title).press("Enter")
+        expect(self.page.locator("details code")).to_have_text("6 * 7")
+        expect(self.page.locator("details samp")).to_have_text("42")
+        self.check_width(320)
+
+    def test_save_instructions_match_the_configured_storage(self):
+        for persistent, destination in [(False, "to persistent storage"), (True, "in your home folder")]:
+            with self.subTest(persistent=persistent):
+                self.render("home", resize=False, workspace_starts_in_lab=True,
+                            workspace_home_persistent=persistent)
+                self.page.get_by_text("Run your first Python notebook").press("Enter")
+                expect(self.page.get_by_text("Save the notebook " + destination)).to_be_visible()
+                self.chooser(workspace_home_persistent=persistent)
+                guide = self.page.locator(".scigethub-launch-guide")
+                guide.locator("summary").press("Enter")
+                expect(guide).to_contain_text("Save your work " + destination)
+                if not persistent:
+                    expect(guide).not_to_contain_text("home folder")
+
+    def test_signed_in_application_access_help_tracks_active_integrations(self):
+        summary = self.page.get_by_text("Access to connected applications", exact=True)
+        self.render("home", resize=False)
+        expect(summary).to_have_count(0)
+        for microscopy in (True, False):
+            self.render("home", resize=False, webknossos_enabled=microscopy, openmetadata_enabled=not microscopy,
+                        branding_support_url="https://help.example.invalid/request",
+                        branding_support_label="Request access")
+            summary.press("Enter")
+            expect(self.page.get_by_text("WEBKNOSSOS", exact=True)).to_have_count(int(microscopy))
+            expect(self.page.get_by_text("OpenMetadata", exact=True)).to_have_count(int(not microscopy))
+            expect(self.page.get_by_role("link", name="Request access")).to_have_attribute(
+                "href", "https://help.example.invalid/request")
+            self.check_width(320)
+
+    def test_returning_to_a_stopped_workspace_offers_recovery(self):
+        label = "OMOP VRE · Small · 4 CPU / 8G memory"
+        options = dict(resize=False, workspace_home_persistent=True, workspace_idle_interval="3 hours",
+                       xsrf_token="fixture")
+        stopped = types.SimpleNamespace(active=False, workspace_launch=label, workspace_stop_reason="memory")
+        self.render("home", default_server=stopped, url="/hub/spawn/researcher", **options)
+        stopped_html = self.html
+        running = types.SimpleNamespace(active=True, workspace_launch=label)
+        self.render("home", default_server=running, **options)
+        self.page.wait_for_function("window._jupyterhub_page_loaded")
+        expect(self.page.get_by_text("Started with", exact=True)).to_be_visible()
+        expect(self.page.get_by_text("Idle servers can stop after 3 hours", exact=False)).to_be_visible()
+        self.page.get_by_text("Saving work and switching environments", exact=True).click()
+        expect(self.page.get_by_text("Files saved in your home folder", exact=False)).to_be_visible()
+        # A failed check or a still-running default server must leave the page alone.
+        self.html = stopped_html
+        for status, data in [(503, {}), (200, {"servers": []}), (200, {"servers": {"": {"ready": True}}}),
+                             (200, {"servers": {"analysis": {}}})]:
+            self.page.route("**/hub/api/user", lambda route: route.fulfill(status=status, json=data), times=1)
+            with self.page.expect_response(ORIGIN + "/hub/api/user") as response:
+                self.page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            self.assertEqual(response.value.request.headers.get("x-xsrftoken"), "fixture")
+            if "analysis" not in data.get("servers", {}):
+                expect(self.page.locator("#stop")).to_be_visible()
+        expect(self.page.get_by_text("Your last workspace ran out of memory.")).to_be_visible()
+        expect(self.page.get_by_text("Last launch", exact=True)).to_be_visible()
+        expect(self.page.get_by_role("link", name="Start My Server")).to_have_attribute("href", "/hub/spawn/researcher")
 
     def test_login_theme_and_tre(self):
         for tre in (False, True):
@@ -171,6 +286,153 @@ class HubInterface(unittest.TestCase):
                     self.assertLessEqual(rect["x"] + rect["width"], width)
                 self.page.keyboard.press("Tab")
                 expect(self.page.locator("summary")).to_be_focused()
+
+    def test_approval_is_visible_before_sign_in_on_mobile(self):
+        buttons = "".join(
+            f'<a class="btn btn-jupyter btn-lg" href="{name.lower()}/oauth_login">Sign in with {name}</a>'
+            for name in ("AAF", "GitHub")
+        )
+        self.render("login", custom_html=f'<div class="service-login">{buttons}</div>',
+                    authenticator=types.SimpleNamespace(request_otp=False, approval_runtime=True))
+        for width in (320, 375, 390):
+            with self.subTest(width=width):
+                self.page.set_viewport_size({"width": width, "height": 667})
+                notice = self.page.get_by_role("note")
+                expect(notice).to_be_in_viewport(ratio=1)
+                self.assertIn("GitHub", notice.inner_text())
+                button = self.page.get_by_role("link", name="Sign in with GitHub")
+                self.assertLess(notice.bounding_box()["y"], button.bounding_box()["y"])
+                self.check_width(width)
+
+    def test_keyboard_changes_only_the_intended_environment_and_size(self):
+        self.chooser(saved={"profile": "medium", "image": "omop"})
+        expect(self.summary).to_contain_text("OMOP VRE · Medium")
+        expect(self.summary).to_have_attribute("role", "status")
+        expect(self.summary).to_contain_text("CPU 8, Memory 16G")
+        medium = self.form.get_by_role("radio", name="Medium")
+        large = self.form.get_by_role("combobox", name="Large Notebook environment")
+        medium.press("Tab")
+        self.page.keyboard.press("Tab")
+        expect(large).to_be_focused()
+        expect(medium).to_be_checked()
+        self.page.keyboard.press("ArrowDown")
+        expect(self.form.get_by_role("radio", name="Large")).to_be_checked()
+        expect(self.summary).to_contain_text("AI Ready workshop) · Large")
+        expect(self.summary).to_contain_text("CPU 16, Memory 32G")
+        self.assertEqual(self.submit_chooser(), {"profile": "large", "image": "science"})
+
+    def test_task_guide_is_plain_text_and_keyboard_accessible(self):
+        self.chooser(branding_environment_guide={
+            "Try Python & R": "Choose Data Science.",
+            "Test <example>": "Literal <b>instructions</b>.",
+        })
+        guide = self.page.locator(".scigethub-launch-guide")
+        guide.locator("summary").press("Enter")
+        expect(guide.locator("dt").first).to_have_text("Try Python & R")
+        expect(guide.locator("dd").last).to_have_text("Literal <b>instructions</b>.")
+        expect(guide.locator("b, example")).to_have_count(0)
+        expect(guide).to_contain_text("Stopping ends running kernels and terminals")
+        self.check_width(320)
+        self.page.keyboard.press("Tab")
+        support = self.page.locator(".scigethub-support-note summary")
+        expect(support).to_be_focused()
+        support.press("Space")
+        expect(self.page.locator(".scigethub-support-note p")).to_be_visible()
+        expect(self.summary).to_contain_text("All Domains · Small")
+
+    def test_clicking_a_dropdown_without_changing_its_value_updates_the_preview(self):
+        self.chooser(saved={"profile": "medium", "image": "omop"})
+        expect(self.summary).to_contain_text("OMOP VRE · Medium")
+        self.form.locator("#profile-option-large--image").click()
+        self.page.keyboard.press("Escape")
+        expect(self.summary).to_contain_text("OMOP VRE · Large")
+        self.assertEqual(self.submit_chooser(), {"profile": "large", "image": "omop"})
+
+    def test_mobile_switch_size_after_selecting_a_release(self):
+        self.open_page(has_touch=True, is_mobile=True)
+        self.page.set_viewport_size({"width": 375, "height": 667})
+        self.chooser()
+        expect(self.summary).to_contain_text("All Domains · Small")
+        # KubeSpawner's stock stylesheet is injected after the Hub's styles.
+        # Check computed layout as the native label can otherwise squeeze the select.
+        expect(self.form.locator(".option").first).to_have_css("flex-direction", "column")
+        self.assertGreater(self.form.locator("select").first.bounding_box()["width"], 270)
+        self.form.locator("select").first.select_option("science-v1")
+        self.form.get_by_role("radio", name="Medium").tap()
+        expect(self.summary).to_contain_text("Data Science v1 · Medium")
+        self.assertEqual(self.submit_chooser(), {"profile": "medium", "image": "science-v1"})
+
+    def test_resize_choice_keeps_the_saved_environment_and_restored_page(self):
+        self.chooser(saved={"profile": "medium", "image": "omop"},
+                     branding_support_url="https://help.example.org/launch")
+        expect(self.summary).to_contain_text("OMOP VRE · Medium")
+        expect(self.page.get_by_role("link", name="Contact support")).to_have_attribute(
+            "href", "https://help.example.org/launch")
+        for width in (320, 375, 768, 1280):
+            with self.subTest(width=width):
+                self.check_width(width)
+        self.form.get_by_role("radio", name="Large").check()
+        expect(self.summary).to_contain_text("OMOP VRE · Large")
+        # A browser may restore only the active controls on history traversal.
+        self.page.evaluate("""() => {
+          document.getElementById('profile-option-small--image').value = 'general';
+          dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}));
+        }""")
+        expect(self.form.locator("#profile-option-small--image")).to_have_value("omop")
+        self.assertEqual(self.submit_chooser(), {"profile": "large", "image": "omop"})
+
+    def test_all_environment_and_size_pairs_reach_kubespawner(self):
+        profiles = launch_profiles()
+        self.chooser(profiles)
+        expect(self.summary).to_contain_text("All Domains · Small")
+        for key in profiles[0]["profile_options"]["image"]["choices"]:
+            self.form.locator("select").first.select_option(key)
+            for profile in profiles:
+                with self.subTest(size=profile["slug"], choice=key):
+                    self.form.get_by_role("radio", name=profile["display_name"]).check()
+                    data = self.form.evaluate("form => Array.from(new FormData(form))")
+                    parsed = self.spawner.options_from_form({k: [v] for k, v in data})
+                    self.assertEqual(parsed, {"profile": profile["slug"], "image": key})
+                    expect(self.summary).to_contain_text(profile["description"])
+
+    def test_unavailable_choices_require_an_explicit_selection(self):
+        profiles = launch_profiles()
+        del profiles[2]["profile_options"]["image"]["choices"]["omop"]
+        self.chooser(profiles, {"profile": "medium", "image": "omop"})
+        expect(self.summary).to_contain_text("OMOP VRE · Medium")
+        self.form.get_by_role("radio", name="Large").check()
+        expect(self.summary).to_contain_text("unavailable for this size")
+        self.assertFalse(self.form.evaluate("form => form.checkValidity()"))
+        self.form.locator("select").last.select_option("science-v1")
+        self.assertEqual(self.submit_chooser(), {"profile": "large", "image": "science-v1"})
+        for saved in ({"profile": "retired"}, {"profile": "medium", "image": "retired"}):
+            with self.subTest(saved=saved):
+                self.chooser(saved=saved)
+                expect(self.summary).to_contain_text("unavailable")
+                self.assertFalse(self.form.evaluate("form => form.checkValidity()"))
+                self.form.locator("select").first.select_option("omop")
+                self.assertEqual(self.submit_chooser(), {"profile": "small", "image": "omop"})
+
+    def test_single_size_and_unmodified_fallbacks(self):
+        self.chooser(launch_profiles()[:1])
+        expect(self.summary).to_contain_text("All Domains · Small")
+        self.form.locator("select").select_option("science")
+        self.assertEqual(self.submit_chooser(), {"profile": "small", "image": "science"})
+        profiles = launch_profiles()
+        profiles[0]["profile_options"]["image"]["unlisted_choice"] = {"enabled": True}
+        self.chooser(profiles)
+        expect(self.summary).to_have_count(0)
+        self.form.locator("select").first.select_option("unlisted-choice")
+        expect(self.form.locator(".js-other-input")).to_be_visible()
+        self.chooser(branding_enabled=False)
+        expect(self.summary).to_have_count(0)
+        expect(self.page.locator(".scigethub-launch-guide")).to_have_count(0)
+        self.open_page(java_script_enabled=False)
+        self.chooser()
+        expect(self.summary).to_have_count(0)
+        self.form.locator("#profile-item-medium").check()
+        self.form.locator("#profile-option-medium--image").select_option("omop")
+        self.assertEqual(self.submit_chooser(), {"profile": "medium", "image": "omop"})
 
     def test_upstream_form_keeps_xsrf_and_labels(self):
         for tre in (False, True):
