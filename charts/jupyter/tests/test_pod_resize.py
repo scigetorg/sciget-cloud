@@ -1192,6 +1192,230 @@ class StateMachineAndRuntimeTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(reason, "pod_replaced")
 
+    def test_rejected_post_audit_logging_and_log_sanitization(self):
+        small, medium = self._small_and_medium()
+        restricted = _make_profile(
+            "Restricted Large",
+            limits={"cpu": 16, "memory": "32G", "smarter-devices/fuse": 1, "ephemeral-storage": "3Gi"},
+            guarantees={"cpu": 8, "memory": "32G", "smarter-devices/fuse": 1},
+        )
+        policies = profile_access.parse_profile_access(
+            {"restricted-large": {"displayName": "Restricted Large", "allowedGroups": ["vip"]}}
+        )
+        pod = _make_pod(
+            uid="uid-1",
+            rv="100",
+            generation=1,
+            observed_generation=1,
+            req_cpu="4",
+            lim_cpu="8",
+            req_mem="16G",
+            lim_mem="16G",
+        )
+        core = FakeCoreV1Api(pod)
+        state = {
+            "v": 1,
+            "pod_uid": "uid-1",
+            "profile": "medium-environment",
+            "display_name": "Medium Environment",
+            "static_fp": pod_resize.compute_static_fingerprint(medium, gated=True),
+            "option_override_fps": {},
+            "op": None,
+        }
+        spawner = FakeSpawner(owner_name="alice", groups=["students"], pod=pod, resize_state=state)
+        log = mock.Mock()
+        runtime = pod_resize.PodResizeRuntime(
+            all_profiles=[small, medium, restricted],
+            policies=policies,
+            gated=True,
+            approval_enabled=True,
+            cooldown_seconds=30.0,
+            core_api_factory=lambda: core,
+            log=log,
+        )
+
+        def _formatted_calls(mock_fn):
+            return [call.args[0] % call.args[1:] for call in mock_fn.call_args_list]
+
+        # 1. Invalid request with newline/control characters -> info audit log, sanitized.
+        with self.assertRaises(pod_resize._ResizeHTTPError):
+            asyncio.run(
+                runtime.handle_post(
+                    actor_name="bob",
+                    owner_user=spawner.user,
+                    spawner=spawner,
+                    server_name="",
+                    body={"action": "bad\nfake=1", "pod_uid": "uid\r\nforged"},
+                )
+            )
+        info_lines = _formatted_calls(log.info)
+        self.assertEqual(len(info_lines), 1)
+        self.assertIn("pod_resize_audit", info_lines[0])
+        self.assertIn("result=invalid_request", info_lines[0])
+        self.assertIn("actor=bob", info_lines[0])
+        self.assertNotIn("\n", info_lines[0])
+        self.assertNotIn("\r", info_lines[0])
+        self.assertEqual(log.warning.call_count, 0)
+
+        # 2. Unapproved owner -> warning audit log.
+        def _deny_approval(u, ctx):
+            raise RuntimeError("not approved")
+
+        auth_deny = types.SimpleNamespace(approval_runtime=types.SimpleNamespace(require_approved_user=_deny_approval))
+        with self.assertRaises(pod_resize._ResizeHTTPError):
+            asyncio.run(
+                runtime.handle_post(
+                    actor_name="alice",
+                    owner_user=spawner.user,
+                    spawner=spawner,
+                    server_name="",
+                    body={"action": "resize", "profile": "restricted-large", "pod_uid": "uid-1"},
+                    authenticator=auth_deny,
+                )
+            )
+        warn_lines = _formatted_calls(log.warning)
+        self.assertEqual(len(warn_lines), 1)
+        self.assertIn("result=not_approved", warn_lines[0])
+        self.assertIn("owner=alice", warn_lines[0])
+
+        # 3. Unauthorized profile -> warning audit log.
+        auth_ok = types.SimpleNamespace(approval_runtime=types.SimpleNamespace(require_approved_user=lambda u, c: None))
+        with self.assertRaises(pod_resize._ResizeHTTPError):
+            asyncio.run(
+                runtime.handle_post(
+                    actor_name="instructor1",
+                    owner_user=spawner.user,
+                    spawner=spawner,
+                    server_name="",
+                    body={"action": "resize", "profile": "restricted-large", "pod_uid": "uid-1"},
+                    authenticator=auth_ok,
+                )
+            )
+        warn_lines = _formatted_calls(log.warning)
+        self.assertEqual(len(warn_lines), 2)
+        self.assertIn("result=unauthorized", warn_lines[-1])
+        self.assertIn("actor=instructor1", warn_lines[-1])
+        self.assertIn("to=restricted-large", warn_lines[-1])
+
+        # 4. Stale pod_uid -> warning audit log.
+        with self.assertRaises(pod_resize._ResizeHTTPError):
+            asyncio.run(
+                runtime.handle_post(
+                    actor_name="alice",
+                    owner_user=spawner.user,
+                    spawner=spawner,
+                    server_name="",
+                    body={"action": "resize", "profile": "default-environment", "pod_uid": "stale-uid"},
+                    authenticator=auth_ok,
+                )
+            )
+        warn_lines = _formatted_calls(log.warning)
+        self.assertEqual(len(warn_lines), 3)
+        self.assertIn("result=pod_replaced", warn_lines[-1])
+
+        # 5. Incompatible (memory reduction) -> info audit log.
+        with self.assertRaises(pod_resize._ResizeHTTPError):
+            asyncio.run(
+                runtime.handle_post(
+                    actor_name="alice",
+                    owner_user=spawner.user,
+                    spawner=spawner,
+                    server_name="",
+                    body={"action": "resize", "profile": "default-environment", "pod_uid": "uid-1"},
+                    authenticator=auth_ok,
+                )
+            )
+        info_lines = _formatted_calls(log.info)
+        self.assertIn("result=incompatible", info_lines[-1])
+        self.assertIn("from=medium-environment", info_lines[-1])
+        self.assertIn("to=default-environment", info_lines[-1])
+
+        # 6. Cooldown -> info audit log.
+        runtime.mark_cooldown("alice", "")
+        with self.assertRaises(pod_resize._ResizeHTTPError):
+            asyncio.run(
+                runtime.handle_post(
+                    actor_name="alice",
+                    owner_user=spawner.user,
+                    spawner=spawner,
+                    server_name="",
+                    body={"action": "resize", "profile": "default-environment", "pod_uid": "uid-1"},
+                    authenticator=auth_ok,
+                )
+            )
+        info_lines = _formatted_calls(log.info)
+        self.assertIn("result=cooldown", info_lines[-1])
+
+        # 7. Busy lock -> info audit log.
+        async def _check_busy():
+            async with runtime.post_lock("alice", ""):
+                with self.assertRaises(pod_resize._ResizeHTTPError):
+                    await runtime.handle_post(
+                        actor_name="alice",
+                        owner_user=spawner.user,
+                        spawner=spawner,
+                        server_name="",
+                        body={"action": "resize", "profile": "default-environment", "pod_uid": "uid-1"},
+                        authenticator=auth_ok,
+                    )
+
+        asyncio.run(_check_busy())
+        info_lines = _formatted_calls(log.info)
+        self.assertIn("result=busy", info_lines[-1])
+
+    def test_install_defers_startup_logs_to_init_spawners(self):
+        small, _ = self._small_and_medium()
+
+        def _cfg(key, default=None):
+            mapping = {
+                "custom.podResize": {"enabled": True},
+                "singleuser.profileList": [small],
+                "custom.profileAccess": {},
+                "singleuser.extraResource": {},
+                "custom.userApproval": {"enabled": True},
+            }
+            return mapping.get(key, default)
+
+        init_calls = []
+
+        class FakeJupyterHub:
+            def __init__(self):
+                self.log = mock.Mock()
+
+            async def init_spawners(self):
+                init_calls.append("orig")
+                return "ok"
+
+        fake_jh_pkg = types.ModuleType("jupyterhub")
+        fake_jh_app = types.ModuleType("jupyterhub.app")
+        fake_jh_app.JupyterHub = FakeJupyterHub
+        fake_jh_pkg.app = fake_jh_app
+
+        c = types.SimpleNamespace(JupyterHub=types.SimpleNamespace(template_vars={}, extra_handlers=[]))
+        install_log = mock.Mock()
+        with mock.patch.dict(sys.modules, {"jupyterhub": fake_jh_pkg, "jupyterhub.app": fake_jh_app}):
+            with mock.patch.object(pod_resize, "make_api_handler", return_value=object()):
+                pod_resize.install(c, _cfg, log=install_log)
+                # Calling install a second time must remain idempotent (no stacked wrappers).
+                pod_resize.install(c, _cfg, log=install_log)
+
+            # Startup INFO log must NOT fire during extraConfig load.
+            self.assertEqual(install_log.info.call_count, 0)
+
+            hub = FakeJupyterHub()
+            res = asyncio.run(hub.init_spawners())
+            self.assertEqual(res, "ok")
+            self.assertEqual(init_calls, ["orig"])
+            self.assertEqual(hub.log.info.call_count, 1)
+            msg = hub.log.info.call_args.args[0] % hub.log.info.call_args.args[1:]
+            self.assertEqual(msg, "pod_resize enabled profiles=1 gated=False approval=True")
+
+    def test_ui_caveat_avoids_unconditional_dev_shm_claim(self):
+        html = (FILES_DIR / "branding" / "pod_resize.html").read_text(encoding="utf-8")
+        self.assertIn('id="scigethub-resize-caveat"', html)
+        self.assertIn("Existing worker pools keep their startup sizing until that kernel restarts.", html)
+        self.assertNotIn("/dev/shm", html)
+
 
 if __name__ == "__main__":
     unittest.main()
