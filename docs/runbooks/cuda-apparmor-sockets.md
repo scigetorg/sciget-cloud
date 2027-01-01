@@ -144,6 +144,6 @@ The workstation's cluster connection was closed during this branch rollout;
 the earlier Play Europe live result remains the end-to-end evidence.
 
 For modified security charts, run `helm dependency update charts/security` and
-`python3 charts/security/tests/test_cuda_sockets.py`. The checks exercise enabled
-and disabled delivery, loader shell syntax, resource budgets, and config mirrors.
-Keep the existing MATLAB socket checks passing too.
+`python3 charts/security/tests/test_socket_policies.py`. The checks exercise enabled
+and disabled delivery, loader shell syntax, and resource budgets for both CUDA and
+MATLAB socket policies.

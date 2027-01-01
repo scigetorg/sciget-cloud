@@ -55,6 +55,17 @@ class IntegrityRenderTest(unittest.TestCase):
         zero_ct = zero_docs["Job", "omop-cdm-seed-1"]["spec"]["template"]["spec"]["containers"][0]
         self.assertEqual(_env(zero_ct)["MIN_VISIT_LINK_PERCENT"], "0")
 
+    def test_audit_runs_before_the_completion_marker(self) -> None:
+        data = _render(*SEED)["ConfigMap", "omop-cdm-seed-scripts"]["data"]
+        r_script, shell = data["run-ddl-and-seed.R"], data["load-vocab-and-index.sh"]
+        for marker in ("('seed_completed', 'eunomia-gibleed:%s')", "('seed_completed', 'cdm-csv-from-pvc:%s')"):
+            before = r_script[: r_script.index(marker)]
+            self.assertGreater(before.rindex("integrity_sql,"), before.rindex("vocab_allowlist_sql,"))
+        load = shell[shell.index("BEGIN;"):]
+        load = load[: load.index("COMMIT;")]
+        self.assertIn(r"\i /scripts/cdm_integrity.sql", load)
+        self.assertIn("vocab_source_sha256", load)
+
     def test_integrity_check_mode_is_read_only(self) -> None:
         args = [*SEED, "--set", "cdmPostgres.seedJob.dataset=integrity-check"]
         docs = _render(*args)

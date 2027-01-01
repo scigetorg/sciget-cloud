@@ -320,6 +320,22 @@ setImmediate(() => {
                      "/d2e/analytics-svc/api/services/cohort"):
             self.assertNotRegex(path, pattern)
 
+    def test_cohort_upgrade_keeps_the_restricted_role(self):
+        sql = (REPO_ROOT / "scripts/omop/d2e_cohorts.sql").read_text(encoding="utf-8")
+        code = re.sub(r"--.*", "", sql)
+        self.assertIn("SET LOCAL ROLE d2e_training_reader;", code.split("CREATE TABLE")[0])
+        self.assertIn("CREATE TABLE IF NOT EXISTS d2e_results.cohort_definition", code)
+        self.assertIn("cohort_definition_id integer PRIMARY KEY", code)
+        self.assertNotRegex(code, r"\b(GRANT|DROP|TRUNCATE|DELETE|INSERT INTO|ALTER)\b")
+
+    def test_characterization_snapshot_excludes_source_values(self):
+        sql = (REPO_ROOT / "scripts/omop/d2e_characterization.sql").read_text(encoding="utf-8")
+        ids = {int(i) for i in re.findall(r"\d+", re.search(r"ARRAY\[([\d,\s]+)\]", sql)[1])}
+        self.assertLessEqual({0, 1, 2, 104, 117, 400, 1800}, ids)
+        self.assertFalse(ids & {1900, 1901})
+        # Dependent views would block Achilles from dropping its tables.
+        self.assertNotRegex(sql, r"CREATE (OR REPLACE )?VIEW d2e_results\.achilles")
+
     def test_unsupported_tabs_are_off_by_default(self):
         for auth in ("", ",jupyterhubAuth.enabled=true,"
                          "jupyterhubAuth.hubPublicUrl=https://hub.example.org"):

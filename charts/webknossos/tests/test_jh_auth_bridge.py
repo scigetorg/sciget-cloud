@@ -172,7 +172,16 @@ class HelpersTest(unittest.TestCase):
             )
         )
 
-    def test_extract_single_auth_set_cookie_ignores_clearing_cookie(self):
+    def test_extract_single_auth_set_cookie_rejects_multiple_and_ignores_clearing(self):
+        self.assertIsNone(
+            bridge_mod.extract_single_auth_set_cookie(
+                [
+                    "id=first; Path=/; Secure; HttpOnly",
+                    "id=second; Path=/; Secure; HttpOnly",
+                ],
+                "id",
+            )
+        )
         self.assertEqual(
             bridge_mod.extract_single_auth_set_cookie(
                 [

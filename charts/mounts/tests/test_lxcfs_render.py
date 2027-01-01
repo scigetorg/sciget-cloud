@@ -84,6 +84,7 @@ class LxcfsRenderTests(unittest.TestCase):
         probe_script = probe["exec"]["command"][-1]
         subprocess.run(["bash", "-n"], input=probe_script, text=True, check=True)
         self.assertIn("fuse.lxcfs", probe_script)
+        self.assertIn("^[0-9]+([-,][0-9]+)*$", probe_script)
         for suffix in (
             "/proc/meminfo",
             "/proc/cpuinfo",

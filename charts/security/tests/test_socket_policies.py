@@ -69,6 +69,9 @@ class SocketPolicyDaemonSetTests(unittest.TestCase):
 
                 command = container["command"][-1]
                 subprocess.run(["bash", "-n"], input=command, text=True, check=True)
+                self.assertIn("/etc/apparmor.d/abstractions/base.d/", command)
+                self.assertIn('grep -q "abstractions/base.d" /etc/apparmor.d/abstractions/base', command)
+                self.assertIn("include[[:space:]]+<abstractions/base>", command)
                 self.assertIn(rule.replace('"', '\\"'), command)
                 self.assertIn("apparmor_parser --skip-cache -r", command)
                 self.assertNotIn("complain", command)
