@@ -673,15 +673,15 @@ class KeptLogTest(unittest.TestCase):
 
     def test_a_credential_in_two_records(self):
         """The runtime splits a long line, and the search must see it whole."""
-        password = "PLAINTEXT-password-" + "k" * 32
-        for number, form in enumerate((password, base64.b64encode(password.encode()).decode())):
+        sample = "PLAINTEXT-sample-" + "k" * 32
+        for number, form in enumerate((sample, base64.b64encode(sample.encode()).decode())):
             content = record(f"x {form[:11]}", "P") + record(f"{form[11:]} y")
             self.assertFalse(form in content)
             self.written(f"aaa{number}", content)
             self.there.keep_log()
             with self.subTest(number), self.assertRaises(safe.Failed) as caught:
-                verify_airlock_controller.nothing_is_in("the log of the controller", self.there.read_log(), {password})
-            without(self, str(caught.exception), (password, form[:11], form[11:]))
+                verify_airlock_controller.nothing_is_in("the log of the controller", self.there.read_log(), {sample})
+            without(self, str(caught.exception), (sample, form[:11], form[11:]))
 
     def test_a_log_that_goes_on_in_another_file(self):
         """As when the kubelet rotates it. Then what follows would not be in the kept one."""
