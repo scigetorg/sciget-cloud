@@ -50,6 +50,8 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: ghcr.io/scigetorg/sciget-cloud/webapi:${{ github.sha }}
+          cache-from: type=gha,scope=webapi
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=webapi' || '' }}
           labels: |
             org.opencontainers.image.source=https://github.com/scigetorg/sciget-cloud
       - name: Smoke test
@@ -95,6 +97,7 @@ jobs:
           context: images/webapi
           platforms: linux/amd64
           push: true
+          cache-from: type=gha,scope=webapi
           tags: |
             ghcr.io/scigetorg/sciget-cloud/webapi:${{ steps.meta.outputs.version }}
             ghcr.io/scigetorg/sciget-cloud/webapi:${{ github.sha }}

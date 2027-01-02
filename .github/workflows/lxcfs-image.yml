@@ -39,6 +39,8 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: ghcr.io/scigetorg/sciget-cloud/lxcfs:${{ github.sha }}
+          cache-from: type=gha,scope=lxcfs
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=lxcfs' || '' }}
           labels: |
             org.opencontainers.image.source=https://github.com/scigetorg/sciget-cloud
       - name: Smoke test

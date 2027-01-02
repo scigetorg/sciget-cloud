@@ -18,11 +18,14 @@
     "charts/openmetadata/values.yaml",
     "charts/omop/values.yaml",
     "charts/data2evidence/values.yaml",
-    "images/webapi/Dockerfile",
-    "images/ares/Dockerfile"
+    ".github/workflows/*.yml",
+    "charts/argo/Dockerfile",
+    "images/**/Dockerfile"
   ],
   "enabledManagers": [
-    "custom.regex"
+    "custom.regex",
+    "dockerfile",
+    "github-actions"
   ],
   "customManagers": [
     {
@@ -67,17 +70,6 @@
         "(?:^|\\r?\\n)  ohdsihades:[ \\t]+[\"']?(?<depName>ghcr\\.io/neurodesk/ohdsihades):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
         "(?:^|\\r?\\n)  usagi:[ \\t]+[\"']?(?<depName>ghcr\\.io/neurodesk/usagi):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)",
         "(?:^|\\r?\\n)  image:[ \\t]+[\"']?(?<depName>python):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})[\"']?[ \\t]*(?:\\r?\\n|$)"
-      ],
-      "datasourceTemplate": "docker"
-    },
-    {
-      "description": "Track digest-pinned upstream base images in images/webapi/Dockerfile and images/ares/Dockerfile.",
-      "customType": "regex",
-      "managerFilePatterns": [
-        "/^images/(?:webapi|ares)/Dockerfile$/"
-      ],
-      "matchStrings": [
-        "(?:^|\\r?\\n)FROM[ \\t]+(?<depName>[a-z0-9./_-]+):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})(?:[ \\t]+AS[ \\t]+[A-Za-z0-9_-]+)?[ \\t]*(?:\\r?\\n|$)"
       ],
       "datasourceTemplate": "docker"
     },
@@ -128,7 +120,7 @@
       ]
     },
     {
-      "description": "Hold PostgreSQL, Redis, Python, Nginx, Node, Temurin, and NFS-Ganesha images on their pinned tag series (digest refreshes only).",
+      "description": "Hold PostgreSQL, Redis, Python, Nginx, Node, Temurin, Debian, Go, and NFS-Ganesha images on their pinned tag series (digest refreshes only).",
       "matchPackageNames": [
         "postgres",
         "redis",
@@ -136,6 +128,8 @@
         "nginxinc/nginx-unprivileged",
         "node",
         "eclipse-temurin",
+        "debian",
+        "golang",
         "ghcr.io/2i2c-org/nfs-ganesha"
       ],
       "matchUpdateTypes": [
@@ -144,6 +138,70 @@
         "patch"
       ],
       "enabled": false
+    },
+    {
+      "description": "Keep the Argo CD repo-server base on the minor release that the argo-cd chart in charts/argo ships.",
+      "matchPackageNames": [
+        "quay.io/argoproj/argocd"
+      ],
+      "matchUpdateTypes": [
+        "major",
+        "minor"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "An Argo CD patch release also needs the matching image tag in charts/argo/values.yaml.",
+      "matchPackageNames": [
+        "quay.io/argoproj/argocd"
+      ],
+      "prBodyNotes": [
+        "Before merging, set `argo-cd.global.image.tag` in `charts/argo/values.yaml` to the same tag and digest as this base image."
+      ]
+    },
+    {
+      "description": "The WebAPI and Ares image workflows publish immutable VERSION tags.",
+      "matchManagers": [
+        "dockerfile"
+      ],
+      "matchFileNames": [
+        "images/webapi/Dockerfile",
+        "images/ares/Dockerfile"
+      ],
+      "prBodyNotes": [
+        "Bump the `VERSION` file next to this Dockerfile in the same PR, or the image workflow fails because the tag already exists."
+      ]
+    },
+    {
+      "description": "The TRE session base is reviewed with the seal, so open its update only on request from the Dependency Dashboard.",
+      "matchPackageNames": [
+        "ghcr.io/scigetorg/omopdesktop"
+      ],
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "Keep the Python of CI on the series of the Python images.",
+      "matchDepTypes": [
+        "uses-with"
+      ],
+      "matchDepNames": [
+        "python"
+      ],
+      "matchUpdateTypes": [
+        "major",
+        "minor"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Keep the Helm of CI on 3.x, which Argo CD 3.4 renders with.",
+      "matchDepTypes": [
+        "uses-with"
+      ],
+      "matchDepNames": [
+        "helm"
+      ],
+      "allowedVersions": "<4.0.0"
     },
     {
       "description": "Group WEBKNOSSOS runtime base image digest refreshes into one PR.",
