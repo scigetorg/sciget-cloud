@@ -347,11 +347,11 @@ above.
 
 ## Automated image updates (Renovate)
 
-[`renovate.json`](../renovate.json) is scoped exclusively to
-`charts/webknossos/values.yaml` (via `includePaths` and
-`enabledManagers: ["custom.regex"]`, leaving other charts and GitHub Actions
-workflows untouched) and runs via the organization Renovate GitHub App weekly
-before 6am Monday `Australia/Brisbane` with a Dependency Dashboard issue:
+[`renovate.json`](../renovate.json) runs via the organization Renovate GitHub App
+weekly before 6am Monday `Australia/Brisbane` with a Dependency Dashboard issue.
+It covers the GitHub Actions workflows, the image Dockerfiles and the pinned
+images of a few charts (see `includePaths`). For
+`charts/webknossos/values.yaml`:
 
 - **`scalableminds/webknossos`**: Tracks CalVer release tags (`YY.MM.PATCH`) only,
   ignoring Docker Hub branch/PR builds and zero-padded patch tags, and refreshes

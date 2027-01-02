@@ -41,6 +41,8 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: ghcr.io/scigetorg/sciget-cloud/home-image-csi:${{ github.sha }}
+          cache-from: type=gha,scope=home-image-csi
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=home-image-csi' || '' }}
       - name: Smoke test
         run: |
           docker run --rm --entrypoint python \

@@ -39,6 +39,8 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: ghcr.io/scigetorg/sciget-cloud/argocd-repo-server:${{ github.sha }}
+          cache-from: type=gha,scope=argocd-repo-server
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=argocd-repo-server' || '' }}
       - name: Verify helm-secrets wrapper and SOPS binary
         run: |
           docker run --rm --entrypoint /usr/local/bin/sops ghcr.io/scigetorg/sciget-cloud/argocd-repo-server:${{ github.sha }} --version

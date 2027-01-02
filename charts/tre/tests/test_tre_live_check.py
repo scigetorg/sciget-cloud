@@ -1594,11 +1594,14 @@ class InsideTest(unittest.TestCase):
 
 
 class CleanupTest(unittest.TestCase):
+    """The signal goes to the thread that runs the test, as with_cleanup blocks it there only. One for the
+    whole process can reach another thread, such as the one of a pytest-xdist worker."""
+
     def test_a_signal_during_the_cleanup_waits_for_its_end(self):
         done = []
 
         def cleanup():
-            os.kill(os.getpid(), signal.SIGTERM)
+            signal.raise_signal(signal.SIGTERM)
             done.append("cleanup")
 
         before = signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
@@ -1612,7 +1615,7 @@ class CleanupTest(unittest.TestCase):
         before = signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
         self.addCleanup(signal.signal, signal.SIGTERM, before)
         with self.assertRaises(SystemExit):
-            live_check.with_cleanup(lambda: (os.kill(os.getpid(), signal.SIGTERM), time.sleep(5), done.append("work")),
+            live_check.with_cleanup(lambda: (signal.raise_signal(signal.SIGTERM), time.sleep(5), done.append("work")),
                                     lambda: done.append("cleanup"))  # fmt: skip
         self.assertEqual(done, ["cleanup"])
 
