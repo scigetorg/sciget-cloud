@@ -178,15 +178,16 @@ class Cluster:
 
 
 @contextlib.contextmanager
-def cluster(image, cilium):
-    name = f"tre-frame-{uuid.uuid4().hex[:8]}"
+def cluster(image, cilium, *server):
+    """k3s with this Cilium in one container. `server` are more arguments for `k3s server`."""
+    name =f"tre-frame-{uuid.uuid4().hex[:8]}"
     manifests = safe.raw(subprocess.run(
         ["helm", "template", "cilium", "cilium", "--repo", "https://helm.cilium.io", "--version", cilium, "-n", "kube-system",
          "--set", CILIUM], text=True, capture_output=True, check=True, timeout=120,
     )).stdout  # fmt: skip
     try:
         docker("run", "-d", "--name", name, "--privileged", "--tmpfs", "/run", "--tmpfs", "/var/run", image, "server",
-               "--flannel-backend=none", "--disable-network-policy", "--disable=traefik,servicelb,metrics-server",
+               "--flannel-backend=none", "--disable-network-policy", "--disable=traefik,servicelb,metrics-server", *server,
                timeout=300)  # fmt: skip
         k3s = Cluster(name)
         # Cilium's pods mount these and pass on what they mount below.
