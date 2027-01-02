@@ -41,13 +41,15 @@ jobs:
             exit 0
           fi
           # Use full git diff instead of GitHub's paths filter (300-file cap).
-          changed="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")"
+          # --no-renames lists both sides of a move. grep reads all of its input
+          # (no -q), so pipefail cannot see a SIGPIPE from the writer.
+          changed="$(git diff --no-renames --name-only "$BASE_SHA" "$HEAD_SHA")"
           tre="false"
           omop="false"
-          if printf '%s\n' "$changed" | grep -qE '^(charts/tre/|charts/tre-storage/|charts/apps/|charts/argo/|charts/monitoring/|images/tre-|images/cryptbridge-csi/|examples/omop-vre/tre|\.github/workflows/ci\.yml$)'; then
+          if printf '%s\n' "$changed" | grep -E '^(charts/tre/|charts/tre-storage/|charts/apps/|charts/argo/|charts/jupyter/|charts/monitoring/|images/tre-|images/cryptbridge-csi/|examples/omop-vre/|docs/tre-|\.github/workflows/ci\.yml$)' >/dev/null; then
             tre="true"
           fi
-          if printf '%s\n' "$changed" | grep -qE '^(charts/omop/|charts/apps/|examples/omop-vre/|\.github/workflows/ci\.yml$)'; then
+          if printf '%s\n' "$changed" | grep -E '^(charts/omop/|charts/apps/|examples/omop-vre/|\.github/workflows/ci\.yml$)' >/dev/null; then
             omop="true"
           fi
           echo "tre=$tre" >> "$GITHUB_OUTPUT"
@@ -81,6 +83,11 @@ jobs:
             ci-deps-${{ runner.os }}-
       - name: Install Python test dependencies
         run: python3 -m pip install pyyaml pytest pytest-asyncio kubernetes-asyncio aiohttp==3.14.5 tornado jinja2 jupyterhub==5.5.5 oauthenticator==17.4.0
+      - name: Check Hub keyboard navigation and responsive layouts
+        run: |
+          python3 -m pip install playwright==1.66.1
+          python3 -m playwright install --only-shell chromium
+          python3 charts/jupyter/tests/verify_interface.py
       - name: Build Helm chart dependencies from Chart.lock
         run: |
           helm repo add --force-update argo https://argoproj.github.io/argo-helm
@@ -278,11 +285,6 @@ jobs:
             ci-deps-${{ runner.os }}-
       - name: Install Python test dependencies
         run: python3 -m pip install pyyaml pytest pytest-asyncio kubernetes-asyncio aiohttp==3.14.5 tornado jinja2 jupyterhub==5.5.5 oauthenticator==17.4.0
-      - name: Check Hub keyboard navigation and responsive layouts
-        run: |
-          python3 -m pip install playwright==1.66.1
-          python3 -m playwright install --only-shell chromium
-          python3 charts/jupyter/tests/verify_interface.py
       - name: Build Helm chart dependencies from Chart.lock
         run: |
           helm repo add --force-update argo https://argoproj.github.io/argo-helm
