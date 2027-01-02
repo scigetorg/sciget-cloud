@@ -173,6 +173,19 @@
       ]
     },
     {
+      "description": "A change to these workflows also needs a new VERSION tag.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchFileNames": [
+        ".github/workflows/webapi-image.yml",
+        ".github/workflows/ares-image.yml"
+      ],
+      "prBodyNotes": [
+        "Bump `images/webapi/VERSION` or `images/ares/VERSION` for each of `webapi-image.yml` and `ares-image.yml` that this PR changes, or that image workflow fails because the tag already exists."
+      ]
+    },
+    {
       "description": "The TRE session base is reviewed with the seal, so open its update only on request from the Dependency Dashboard.",
       "matchPackageNames": [
         "ghcr.io/scigetorg/omopdesktop"
