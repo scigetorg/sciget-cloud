@@ -25,6 +25,7 @@ env:
 jobs:
   mirror:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     if: github.ref == 'refs/heads/main'
     permissions:
       packages: write
