@@ -114,12 +114,23 @@ def configure(c, max_age_seconds, root=pathlib.Path("/etc/tre")):
     c.CryptKeeper.keys = []
 
     c.JupyterHub.proxy_class = TREProxy
+    # Only login.html is overridden. It inherits the upstream authentication form.
+    c.JupyterHub.template_paths = [str(root / "hub")]
 
     # The proxy pod has no DNS, so the route to the hub must be an address.
     c.JupyterHub.hub_connect_url = (
         f"http://{_service_host('HUB')}:{os.environ['HUB_SERVICE_PORT']}"
     )
     c.JupyterHub.cookie_max_age_days = 1
+    # TLS terminates at the ingress. Preserve the Hub's own per-handler CSP
+    # and the same-origin Referer used by the OAuth consent form.
+    tornado = c.JupyterHub.setdefault("tornado_settings", {})
+    tornado.setdefault("xsrf_cookie_kwargs", {}).update(secure=True, samesite="Lax")
+    tornado.setdefault("headers", {}).update({
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "same-origin",
+        "X-Content-Type-Options": "nosniff",
+    })
 
     c.JupyterHub.authenticator_class = TREAuthenticator
     c.Authenticator.allow_all = False

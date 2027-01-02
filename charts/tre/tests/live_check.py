@@ -59,6 +59,8 @@ import sys
 import time
 from urllib.parse import quote, urljoin, urlsplit
 
+import safe
+
 # ---------------------------------------------------------------- The contract
 
 PYTHON = "/opt/conda/bin/python3"
@@ -1362,7 +1364,7 @@ def pod_logs(pod):
             if options and re.search("previous terminated container .* not found", done.stderr):
                 none[name] = "removed by the kubelet"
             else:
-                failed[name] = done.stderr.strip()[-300:]
+                failed[name] = f"exit status {done.returncode}, {safe.measured((done.stderr or '').strip())}"
 
     for kind, container in containers(pod):
         name = f"{metadata['namespace']}/{metadata['name']}/{container['name']}"

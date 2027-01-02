@@ -233,7 +233,9 @@ build_strategus_shiny_app <- function(local_sqlite, manifest) {
     resultDatabaseSettings = result_db_settings,
     title = app_title,
     studyDescription = study_description,
-    protocolLink = link_check$value
+    protocolLink = link_check$value,
+    htmlHeader = paste(readLines(file.path(script_dir, "shiny-navigation.html"),
+                                 warn = FALSE), collapse = "\n")
   )
 }
 

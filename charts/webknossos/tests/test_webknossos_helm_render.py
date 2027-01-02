@@ -12,6 +12,7 @@ import yaml
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 HELM = shutil.which("helm")
+MIDDLEWARES = "traefik.ingress.kubernetes.io/router.middlewares"
 
 BASE_ARGS = [
     "webknossos",
@@ -71,7 +72,12 @@ class WebknossosHelmRenderTest(unittest.TestCase):
         self.assertEqual([ing["metadata"]["name"] for ing in ingresses], ["webknossos"])
 
         main_ing = ingresses[0]
-        self.assertNotIn("annotations", main_ing["metadata"])
+        self.assertEqual(main_ing["metadata"]["annotations"], {
+            MIDDLEWARES: "default-webknossos-browser-security@kubernetescrd",
+        })
+        middleware = _by_kind_name(docs)[("Middleware", "webknossos-browser-security")]
+        self.assertEqual(middleware["apiVersion"], "traefik.io/v1alpha1")
+        self.assertEqual(middleware["spec"]["headers"], {"frameDeny": True, "contentTypeNosniff": True})
         paths = main_ing["spec"]["rules"][0]["http"]["paths"]
         self.assertEqual(
             paths,
@@ -117,6 +123,7 @@ class WebknossosHelmRenderTest(unittest.TestCase):
             ["webknossos"],
         )
         self.assertNotIn(("Deployment", "webknossos-jh-auth"), _by_kind_name(docs_no_auth))
+        self.assertIn(("Middleware", "webknossos-browser-security"), _by_kind_name(docs_no_auth))
 
         # ingress.enabled=false even if jupyterhubAuth.enabled=true and rootLanding.enabled=true
         docs_no_ingress = _helm_template(
@@ -135,7 +142,33 @@ class WebknossosHelmRenderTest(unittest.TestCase):
             ]
         )
         self.assertEqual([d for d in docs_no_ingress if d["kind"] == "Ingress"], [])
+        self.assertFalse(any(d["kind"] == "Middleware" for d in docs_no_ingress))
         self.assertNotIn(("Deployment", "webknossos-jh-auth"), _by_kind_name(docs_no_ingress))
+
+    def test_middleware_preserves_operator_chain_and_does_not_change_exact_root(self):
+        security = "wk-webknossos-browser-security@kubernetescrd"
+        existing = "wk-auth@kubernetescrd,wk-limit@kubernetescrd"
+        for chain in (existing, f"{existing},{security}"):
+            with self.subTest(chain=chain):
+                key = MIDDLEWARES.replace(".", r"\.")
+                docs = _by_kind_name(_helm_template([
+                    *AUTH_ENABLED_ARGS, "-n", "wk", "--set", "jupyterhubAuth.rootLanding.enabled=true",
+                    "--set-string", "ingress.annotations." + key + "=" + chain.replace(",", r"\,"),
+                ]))
+                main = docs[("Ingress", "webknossos")]["metadata"]["annotations"]
+                root = docs[("Ingress", "webknossos-root-landing")]["metadata"]["annotations"]
+                self.assertEqual(main[MIDDLEWARES], f"{existing},{security}")
+                self.assertEqual(root[MIDDLEWARES], chain)
+
+    def test_external_browser_security_requires_explicit_boolean(self):
+        args = [*BASE_ARGS, "--set", "ingress.enabled=true", "--set", "ingress.className=nginx"]
+        for extra in ([], ["--set-string", "ingress.externalBrowserSecurity=true"]):
+            proc = _run_helm_template([*args, *extra])
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("externalBrowserSecurity", proc.stderr)
+        docs = _helm_template([*args, "--set", "ingress.externalBrowserSecurity=true"])
+        self.assertFalse(any(d["kind"] == "Middleware" for d in docs))
+        self.assertNotIn("annotations", _by_kind_name(docs)[("Ingress", "webknossos")]["metadata"])
 
     def test_root_landing_enabled_renders_dedicated_exact_ingress_with_traefik_priority(self):
         domain = "webknossos.example.org"

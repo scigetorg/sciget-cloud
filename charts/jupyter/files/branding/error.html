@@ -12,7 +12,7 @@
   {% if branding_enabled %}
     {% set _raw_support_url = branding_support_url if branding_support_url is defined else _scigethub_vars.scigethub_default_support_url %}
     {% set _raw_support_label = branding_support_label if branding_support_label is defined and branding_support_label else _scigethub_vars.scigethub_default_support_label %}
-    <div class="container scigethub-page-container">
+    <main class="container scigethub-page-container">
       <section class="scigethub-card scigethub-error-card" role="alert" aria-labelledby="scigethub-error-heading">
         {% block scigethub_error_badge %}
           {% if status_code %}
@@ -45,6 +45,11 @@
                 <p>An unexpected error occurred while handling your request.</p>
               {% endif %}
               {% if extra_error_html %}<p>{{ extra_error_html | safe }}</p>{% endif %}
+              {% if status_code == 403 %}
+                <p>Check that you used the account that was granted access. If you still need permission, contact the workspace administrator.</p>
+              {% elif status_code is defined and status_code | int >= 500 %}
+                <p>Try again in a few minutes. If the problem continues, report the error code and the time it happened.</p>
+              {% endif %}
             {% else %}
               {{ super() }}
             {% endif %}
@@ -58,7 +63,7 @@
         </div>
         {{ _scigethub_macros.render_support_note(_raw_support_url, _raw_support_label, "Need assistance?") }}
       </section>
-    </div>
+    </main>
   {% else %}
     {{ super() }}
   {% endif %}

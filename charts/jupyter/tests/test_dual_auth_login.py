@@ -476,22 +476,15 @@ class OrcidDualAuthTest(unittest.TestCase):
         login_inst = types.SimpleNamespace(
             _set_cookie=lambda name, val, **kw: recorded_cookies.append((name, val, kw))
         )
-        handlers["/orcid/oauth_login"].set_state_cookie(login_inst, "state-123")
-        self.assertEqual(
-            recorded_cookies,
-            [
-                (
-                    "orcid-oauth-state",
-                    "state-123",
-                    {
-                        "expires_days": 1,
-                        "httponly": True,
-                        "secure": True,
-                        "samesite": "Lax",
-                    },
-                )
-            ],
-        )
+        for path, name in (("/oauth_login", "aaf-oauth-state"), ("/orcid/oauth_login", "orcid-oauth-state")):
+            with self.subTest(path=path):
+                handlers[path].set_state_cookie(login_inst, "state-123")
+                self.assertEqual(recorded_cookies.pop(), (name, "state-123", {
+                    "expires_days": 1,
+                    "httponly": True,
+                    "secure": True,
+                    "samesite": "Lax",
+                }))
 
         cleared = []
         cb_inst = types.SimpleNamespace(

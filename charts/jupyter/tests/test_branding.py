@@ -402,13 +402,7 @@ class BrandingTemplatesTest(unittest.TestCase):
         self.assertNotIn("data:image/svg+xml", html)
         self.assertNotIn("scigethub-navbar", html)
 
-    def test_ga4_overlay_extends_scigethub_page_and_preserves_branding_on_all_pages(self):
-        ga4_page = (
-            '{% extends "scigethub_page.html" %}\n'
-            '{% block footer %}{{ super() }}'
-            '<iframe src="{{ static_url(\'ga4.html\') }}" referrerpolicy="origin" hidden></iframe>'
-            '{% endblock footer %}\n'
-        )
+    def test_analytics_is_opt_in_and_isolated_to_authenticated_home(self):
         tvars = self._default_branding_vars()
         dual_html = (
             '<div class="service-login">'
@@ -435,13 +429,23 @@ class BrandingTemplatesTest(unittest.TestCase):
             with self.subTest(template=tpl_name):
                 html = self._render_template(
                     tpl_name,
-                    extra_templates={"page.html": ga4_page},
+                    home_analytics=True,
                     **tvars,
                     **extra_ctx,
                 )
                 self.assertIn("SciGetHub", html)
-                self.assertIn('src="/hub/static/ga4.html"', html)
                 self.assertIn("/hub/static/js/darkmode.js", html)
+                if tpl_name == "home.html":
+                    self.assertEqual(html.count('src="/hub/static/ga4.html"'), 1)
+                    self.assertIn('sandbox="allow-scripts"', html)
+                    self.assertIn('referrerpolicy="origin"', html)
+                    self.assertNotIn("allow-same-origin", html)
+                    for override in ({}, {"home_analytics": False}, {"home_analytics": "false"},
+                                     {"user": None, "home_analytics": True}):
+                        disabled = self._render_template(tpl_name, **tvars, **{**extra_ctx, **override})
+                        self.assertNotIn("ga4.html", disabled)
+                else:
+                    self.assertNotIn("ga4.html", html)
 
     def test_login_template_preserves_dual_auth_next_buttons_unescaped_and_guidance(self):
         next_param = "%2Fhub%2Fapi%2Foauth2%2Fauthorize%3Fclient_id%3Dservice-omop%26state%3Dabc"
@@ -650,14 +654,71 @@ class BrandingTemplatesTest(unittest.TestCase):
         self.assertIn("scigethub-home-actions", html)
         self.assertIn('id="stop"', html)
         self.assertIn('id="start"', html)
+        self.assertIn('<button type="button" id="stop"', html)
+        self.assertRegex(html, r'<button type="button"\s+aria-label="Stop gpu-1"\s+class="stop-server ')
+        self.assertNotRegex(html, r'<a\s+[^>]*id="stop(?:-|")')
         self.assertIn('href="/user/alice/"', html)
         self.assertIn('class="table-responsive"', html)
         self.assertIn('class="server-table table table-striped align-middle mb-0"', html)
         self.assertIn('data-server-name="gpu-1"', html)
         self.assertIn('require(["home"])', html)
 
+    def test_branded_pages_identify_the_view_without_changing_upstream_actions(self):
+        views = (
+            ("admin", "Administration", "react-admin-hook", {}),
+            ("token", "API tokens", "request-token-form", {}),
+            ("spawn", "Server options", "spawn-form", {}),
+            ("spawn_pending", "Starting server", "progress", {}),
+            ("stop_pending", "Stopping server", "stopping", {}),
+            ("not_running", "Server not running", "start-server", {}),
+            ("oauth", "Authorize access", "authorize", {}),
+            ("accept-share", "Accept sharing invitation", "accept", {}),
+            ("logout", "Signed out", "logout-message", {}),
+        )
+        originals = {
+            f"templates/{page}.html": (
+                '{% extends "page.html" %}{% block main %}'
+                f'<div id="{hook}"></div>'
+                '{% endblock %}'
+            )
+            for page, _, hook, _ in views
+        }
+        for page, title, hook, options in (
+            *views,
+            ("login", "Sign in", "login-main", {"login_service": "SSO"}),
+            ("home", "Home", "start", {"default_server": types.SimpleNamespace(active=False)}),
+        ):
+            with self.subTest(page=page):
+                html = self._render_template(page + ".html", originals, **self._default_branding_vars(), **options)
+                self.assertIn(f"<title>{title} — SciGetHub</title>", html)
+                self.assertEqual(len(re.findall(r"<main\b", html)), 1)
+                self.assertEqual(html.count(f'id="{hook}"'), 1)
+                self.assertIn('aria-pressed="false"', html)
+                stock = self._render_template(page + ".html", originals, branding_enabled=False, **options)
+                self.assertIn("<title>JupyterHub</title>", stock)
+                self.assertNotIn("<main", stock)
+
+    def test_help_without_a_configured_destination_is_local_and_actionable(self):
+        html = self._render_template("login.html", **self._default_branding_vars())
+        self.assertIn("<summary>Need help signing in?</summary>", html)
+        self.assertIn("same sign-in method", html)
+        for status, advice in ((403, "granted access"), (503, "Try again in a few minutes")):
+            html = self._render_template("error.html", status_code=status, **self._default_branding_vars())
+            self.assertIn(advice, html)
+            self.assertEqual(html.count("<main"), 1)
+            self.assertIn("<summary>Need assistance?</summary>", html)
+
 
 class BrandingChartWiringTest(unittest.TestCase):
+    def test_white_button_text_contrast_in_both_hubs(self):
+        for path in (BRANDING_DIR / "scigethub_page.html", CHART_DIR.parent / "tre/files/login.html"):
+            css = path.read_text(encoding="utf-8")
+            for state in ("", "hover-"):
+                with self.subTest(path=path, state=state):
+                    self.assertIn(f"--bs-btn-{state}color: #fff;", css)
+                    bg = re.search(rf"--bs-btn-{state}bg:\s*(#[0-9a-f]{{6}});", css)[1]
+                    self.assertGreaterEqual(_wcag_contrast_ratio("#ffffff", bg), 4.5)
+
     def test_svgs_are_valid_xml(self):
         for name in ("scigethub-logo.svg", "scigethub-favicon.svg"):
             root = ET.fromstring((BRANDING_DIR / name).read_text(encoding="utf-8"))
@@ -775,6 +836,10 @@ class BrandingChartWiringTest(unittest.TestCase):
         self.assertIn("branding", hub_values["hub"]["extraConfig"])
         self.assertIn("_install_branding", hub_values["hub"]["extraConfig"]["branding"])
         self.assertIs(hub_values["custom"]["branding"]["enabled"], True)
+
+        apps_tpl = (REPO_ROOT / "charts/apps/templates/jupyter.yml").read_text(encoding="utf-8")
+        self.assertNotIn("custom-page.html", apps_tpl)
+        self.assertIn("home_analytics: true", apps_tpl)
 
     @unittest.skipUnless(shutil.which("helm"), "helm is required for chart rendering tests")
     def test_helm_branding_configmap_wires_all_assets_and_validates_support_url(self):

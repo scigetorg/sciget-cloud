@@ -306,6 +306,23 @@ in the tab's session storage. Automatic attempts are limited to one per minute
 per tab. Failed callbacks leave manual sign-in available. Database login and
 the SciDesktop launch URL are unchanged.
 
+### Browser checks for image upgrades
+
+The chart adds local styles to the ATLAS and Ares pages and keyboard support
+to the Strategus sidebar through `htmlHeader`. These depend on the
+markup in the pinned images. After an upgrade, check a desktop and a narrow
+phone viewport with a signed-in account.
+
+- In ATLAS, open the navigation and account menus with the keyboard. A long
+  account name should wrap within the header.
+- In Ares, open a populated network overview. The source and release controls
+  should stay visible. Only wide tables should need horizontal scrolling.
+  Run `ARES_BROWSER_CHECK=1 bash images/ares/smoke.sh <ares-image-ref>` from
+  the repository root for a local check with empty and sample report data.
+- In the Strategus viewer, Tab should skip a closed sidebar. Open it with
+  the keyboard, select a report, then press Escape from the mobile menu.
+  Focus should return to the menu button.
+
 ## Building shared reference assets, repeatable operator Jobs & benchmarking
 
 - **Idempotent CDM DDL / vocabulary / fixture seeding (`cdmPostgres.seedJob`):**

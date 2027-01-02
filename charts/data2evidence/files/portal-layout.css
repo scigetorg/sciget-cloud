@@ -1,0 +1,57 @@
+/* The fixed header duplicates the banner controls after scrolling. Opacity
+   alone leaves its off-screen copy in the keyboard focus order. */
+.overview .home-header:not(.home-header--scrolled) { visibility: hidden; }
+
+@media (max-width: 1023px) {
+  .overview .home-header {
+    gap: .75rem;
+    padding: .25rem 1rem;
+    box-sizing: border-box;
+  }
+
+  .overview .home-header .logo { margin-left: 0; }
+  .overview .home-header .search-bar { min-width: 0; }
+
+  .overview .overview__banner {
+    position: relative;
+    flex: none;
+    height: auto;
+    padding: 4rem 1rem 1.5rem;
+  }
+
+  .overview .overview__banner .account-button {
+    top: .75rem;
+    right: 1rem;
+  }
+
+  .overview .overview__banner-content {
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 1rem;
+  }
+
+  .overview .overview__banner-content > * { max-width: 100%; }
+  .overview .overview__banner-title {
+    flex: 1 1 23rem;
+    min-width: 0;
+    margin-left: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .overview .overview__banner-title-text { font-size: clamp(1.75rem, 7vw, 2.5rem); }
+  .overview .overview__body { flex-direction: column; height: auto; }
+  .overview .overview__filter,
+  .overview .overview__content { width: 100%; }
+  .overview .overview__content { padding-inline: 1rem; box-sizing: border-box; }
+  .overview .dataset-card__content { min-width: 0; overflow-wrap: anywhere; }
+}
+
+@media (max-width: 639px) {
+  .overview .home-header .logo { display: none; }
+  .overview .home-header { gap: .5rem; padding-inline: .5rem; }
+  .overview .home-header .account-button > button { max-width: 38vw; }
+  .overview .overview__banner-image { max-height: 9rem; }
+  .overview .dataset-card .alp-card__content { flex-direction: column; }
+  .overview .dataset-card__chart { max-width: 100%; }
+  .overview .dataset-card__content { padding: 1rem; }
+}

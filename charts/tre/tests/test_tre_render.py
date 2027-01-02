@@ -727,8 +727,11 @@ class RenderTest(unittest.TestCase):
 
     def test_the_hub_gets_its_code_and_settings(self):
         data = self.one("ConfigMap", "tre-hub")["data"]
-        for name in ("tre_hub.py", "tre_spawner.py", "tre_db.py", "tre_reaper.py"):
+        for name in ("tre_hub.py", "tre_spawner.py", "tre_db.py", "tre_reaper.py", "login.html"):
             self.assertEqual(data[name].strip(), (CHART / "files" / name).read_text().strip())
+        self.assertIn('{% extends "templates/login.html" %}', data["login.html"])
+        self.assertEqual(re.findall(r"{% block (\w+)", data["login.html"]), ["stylesheet"])
+        self.assertNotIn("<script", data["login.html"])
 
     def test_no_document_is_dropped_by_a_template_mistake(self):
         result = helm_template(VALID_VALUES)

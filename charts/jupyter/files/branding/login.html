@@ -1,6 +1,12 @@
 {% extends "templates/login.html" %}
 {% import "scigethub_vars.html" as _scigethub_vars %}
 {% import "scigethub_macros.html" as _scigethub_macros %}
+{% block title -%}
+  {% if branding_enabled %}Sign in — {{ branding_title | default("SciGetHub") }}{% else %}{{ super() }}{% endif %}
+{%- endblock title %}
+{% block main %}
+  {% if branding_enabled %}<main>{{ super() }}</main>{% else %}{{ super() }}{% endif %}
+{% endblock main %}
 {% block login_container %}
   {% if branding_enabled %}
     {% set _hub_title = branding_title | default("SciGetHub") %}
@@ -43,7 +49,7 @@
           {% endif %}
         </div>
       {% endif %}
-      {{ _scigethub_macros.render_support_note(_raw_support_url, _raw_support_label, "Need help signing in?") }}
+      {{ _scigethub_macros.render_support_note(_raw_support_url, _raw_support_label, "Need help signing in?", "Use the same sign-in method you used when you requested access. If you are waiting for approval, ask the person who invited you for an update.") }}
     </section>
   {% else %}
     {{ super() }}

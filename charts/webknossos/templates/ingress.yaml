@@ -2,13 +2,47 @@
 {{- $secretName := default "webknossos-tls" (get (.Values.tls | default dict) "secretName") -}}
 {{- $domain := required "webknossos domain must be set" .Values.domain -}}
 {{- $rootLandingEnabled := eq (include "webknossos.rootLandingEnabled" .) "true" -}}
+{{- $annotations := deepCopy (.Values.ingress.annotations | default dict) -}}
+{{- if not (kindIs "bool" .Values.ingress.externalBrowserSecurity) -}}
+{{- fail "webknossos ingress.externalBrowserSecurity must be a boolean" -}}
+{{- end -}}
+{{- if not .Values.ingress.externalBrowserSecurity -}}
+{{- if ne .Values.ingress.className "traefik" -}}
+{{- fail "configure anti-framing and nosniff at the external edge and set webknossos ingress.externalBrowserSecurity=true for a non-Traefik ingress" -}}
+{{- end -}}
+{{- $key := "traefik.ingress.kubernetes.io/router.middlewares" -}}
+{{- $security := printf "%s-webknossos-browser-security@kubernetescrd" .Release.Namespace -}}
+{{- $chain := list -}}
+{{- range $item := splitList "," (get $annotations $key) -}}
+{{- if trim $item -}}
+{{- $chain = append $chain (trim $item) -}}
+{{- end -}}
+{{- end -}}
+{{- if not (has $security $chain) -}}
+{{- $chain = append $chain $security -}}
+{{- end -}}
+{{- $_ := set $annotations $key (join "," $chain) -}}
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: webknossos-browser-security
+  labels:
+    {{- include "webknossos.labels" . | nindent 4 }}
+spec:
+  headers:
+    # The SPA can display sign-in from more than one URL. Keep the application's
+    # CSP and the bridge's stricter, route-specific policies intact.
+    frameDeny: true
+    contentTypeNosniff: true
+---
+{{ end -}}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: webknossos
   labels:
     {{- include "webknossos.labels" . | nindent 4 }}
-  {{- with .Values.ingress.annotations }}
+  {{- with $annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}

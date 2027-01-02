@@ -111,6 +111,8 @@ def main():
     broker = ResearcherBroker(config, signer, ResearcherClient(config))
 
     class Handler(bridge.make_handler(broker)):
+        sign_in_application = "Data2Evidence"
+
         def do_POST(self):
             if self.path != "/d2e/oauth/token":
                 return super().do_POST()

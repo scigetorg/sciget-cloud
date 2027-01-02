@@ -36,6 +36,7 @@
 {{- $viewerTmpLimit := trim (default "1Gi" $shiny.tmpSizeLimit) -}}
 {{- $resultsDir := ternary (printf "/var/lib/shiny-results/%s" $resultsSubPath) "/var/lib/shiny-results" (not (empty $resultsSubPath)) -}}
 {{- $shinyScript := required "Missing run_shiny.R" (.Files.Get "files/run_shiny.R") -}}
+{{- $navigation := required "Missing shiny-navigation.html" (.Files.Get "files/shiny-navigation.html") -}}
 {{- $bundleCheckScript := required "Missing shiny_bundle_check.R" (.Files.Get "files/shiny_bundle_check.R") }}
 apiVersion: v1
 kind: ConfigMap
@@ -47,6 +48,8 @@ metadata:
 data:
   run_shiny.R: |
 {{ $shinyScript | indent 4 }}
+  shiny-navigation.html: |
+{{ $navigation | indent 4 }}
   shiny_bundle_check.R: |
 {{ $bundleCheckScript | indent 4 }}
 ---
@@ -70,7 +73,7 @@ spec:
         app: omop-shiny
         {{- include "omop.labels" . | nindent 8 }}
       annotations:
-        checksum/script: {{ printf "%s\n%s" $shinyScript $bundleCheckScript | sha256sum | quote }}
+        checksum/script: {{ printf "%s\n%s\n%s" $shinyScript $bundleCheckScript $navigation | sha256sum | quote }}
         {{- if $secretChecksum }}
         checksum/secret: {{ $secretChecksum | quote }}
         {{- end }}

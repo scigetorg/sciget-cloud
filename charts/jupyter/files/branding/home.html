@@ -1,12 +1,15 @@
 {% extends "templates/home.html" %}
 {% import "scigethub_vars.html" as _scigethub_vars %}
 {% import "scigethub_macros.html" as _scigethub_macros %}
+{% block title -%}
+  {% if branding_enabled %}Home — {{ branding_title | default("SciGetHub") }}{% else %}{{ super() }}{% endif %}
+{%- endblock title %}
 {% block main %}
   {% if branding_enabled %}
     {% set _hub_title = branding_title | default("SciGetHub") %}
     {% set _raw_support_url = branding_support_url if branding_support_url is defined else _scigethub_vars.scigethub_default_support_url %}
     {% set _raw_support_label = branding_support_label if branding_support_label is defined and branding_support_label else _scigethub_vars.scigethub_default_support_label %}
-    <div class="container scigethub-page-container">
+    <main class="container scigethub-page-container">
       <section class="scigethub-card scigethub-home-card" aria-labelledby="scigethub-home-heading">
         <p class="scigethub-eyebrow">{{ _hub_title }}</p>
         <h1 id="scigethub-home-heading" class="scigethub-card-title">Your research workspace</h1>
@@ -15,10 +18,9 @@
         </p>
         <div class="scigethub-home-actions">
           {% if default_server.active %}
-            <a id="stop" role="button" class="btn btn-lg btn-danger">Stop My Server</a>
+            <button type="button" id="stop" class="btn btn-lg btn-danger">Stop My Server</button>
           {% endif %}
           <a id="start"
-             role="button"
              class="btn btn-lg btn-primary"
              href="{{ url }}">
             {% if not default_server.active %}Start {% endif %}My Server
@@ -74,19 +76,22 @@
                       {% endif %}
                     </td>
                     <td>
-                      <a role="button"
-                         class="stop-server btn btn-xs btn-danger{% if not spawner.active %} hidden{% endif %}"
-                         id="stop-{{ spawner.name }}">stop</a>
+                      <button type="button"
+                              aria-label="Stop {{ spawner.name }}"
+                              class="stop-server btn btn-xs btn-danger{% if not spawner.active %} hidden{% endif %}"
+                              id="stop-{{ spawner.name }}">stop</button>
                       {% if pod_resize_enabled | default(false) %}
                         <button type="button"
+                                aria-label="Resources for {{ spawner.name }}"
+                                aria-controls="scigethub-pod-resize-root"
                                 class="scigethub-named-resize-btn btn btn-xs btn-outline-secondary{% if not spawner.active %} hidden{% endif %}"
                                 data-server-name="{{ spawner.name }}">resources</button>
                       {% endif %}
-                      <a role="button"
+                      <a aria-label="Start {{ spawner.name }}"
                          class="start-server btn btn-xs btn-primary {% if spawner.active %}hidden{% endif %}"
                          id="start-{{ spawner.name }}"
                          href="{{ base_url }}spawn/{{ user.name }}/{{ spawner.name }}">start</a>
-                      <button role="button"
+                      <button type="button" aria-label="Delete {{ spawner.name }}"
                               class="delete-server btn btn-xs btn-danger{% if spawner.active %} hidden{% endif %}"
                               id="delete-{{ spawner.name }}">delete</button>
                     </td>
@@ -97,7 +102,7 @@
           </div>
         </section>
       {% endif %}
-    </div>
+    </main>
   {% else %}
     {{ super() }}
     <div class="container">
@@ -105,3 +110,42 @@
     </div>
   {% endif %}
 {% endblock main %}
+{% block script %}
+  {{ super() }}
+  {% if branding_enabled or pod_resize_enabled | default(false) %}
+    <script>
+      // home.js hides Stop after a successful request. Named servers disable
+      // the button while waiting, which can leave keyboard focus on the body.
+      document.querySelectorAll("#stop, .stop-server").forEach(function (stop) {
+        var hadFocus = false;
+        stop.addEventListener("click", function () {
+          hadFocus = document.activeElement === stop;
+        }, true);
+        var observer = new MutationObserver(function () {
+          if (!stop.classList.contains("hidden") && stop.style.display !== "none") return;
+          observer.disconnect();
+          var row = stop.closest(".home-server-row");
+          var start = row ? row.querySelector(".start-server") : document.getElementById("start");
+          if (hadFocus && start && (document.activeElement === stop || document.activeElement === document.body)) {
+            start.focus();
+          }
+          var resources = row && row.querySelector(".scigethub-named-resize-btn");
+          if (resources) resources.hidden = true;
+          var panel = document.getElementById("scigethub-pod-resize-root");
+          if (panel) panel.dispatchEvent(new CustomEvent("server-stopped", {
+            detail: row ? row.dataset.serverName : ""
+          }));
+        });
+        observer.observe(stop, { attributeFilter: ["class", "style"] });
+      });
+    </script>
+  {% endif %}
+{% endblock script %}
+{% block footer %}
+  {{ super() }}
+  {% if user and home_analytics is true %}
+    {# Do not give third-party code access to Hub cookies, storage or the parent DOM. #}
+    <iframe sandbox="allow-scripts" referrerpolicy="origin"
+            src="{{ static_url('ga4.html') }}" title="Analytics" hidden></iframe>
+  {% endif %}
+{% endblock footer %}

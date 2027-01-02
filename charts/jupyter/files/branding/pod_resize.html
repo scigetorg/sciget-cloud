@@ -81,18 +81,21 @@
 
 <div id="scigethub-pod-resize-root"
      class="scigethub-resize-panel"
+     role="region"
+     aria-labelledby="scigethub-resize-heading"
      data-base-url="{{ base_url }}"
      data-user-name="{{ user.name }}"
      data-default-active="{{ 'true' if default_server.active else 'false' }}"
      hidden>
   <div class="scigethub-resize-header">
-    <h2 id="scigethub-resize-heading" class="scigethub-resize-title">Resources</h2>
+    <h2 id="scigethub-resize-heading" tabindex="-1" class="scigethub-resize-title">Resources</h2>
     <span id="scigethub-resize-current" class="scigethub-resize-current"></span>
+    <button type="button" id="scigethub-resize-default" class="btn btn-sm btn-outline-secondary" hidden>Show default server resources</button>
   </div>
   <p id="scigethub-resize-caveat" class="scigethub-resize-note" hidden>
     Your kernels keep running. Changes last until the server stops, and returning to less memory requires a restart. Existing worker pools keep their startup sizing until that kernel restarts.
   </p>
-  <div id="scigethub-resize-status" class="scigethub-resize-status" role="status" aria-live="polite" hidden></div>
+  <div id="scigethub-resize-status" tabindex="-1" class="scigethub-resize-status" role="status" aria-live="polite" hidden></div>
   <ul id="scigethub-resize-options" class="scigethub-resize-list"></ul>
 </div>
 
@@ -119,10 +122,13 @@
   var caveatEl = document.getElementById("scigethub-resize-caveat");
   var statusEl = document.getElementById("scigethub-resize-status");
   var optionsEl = document.getElementById("scigethub-resize-options");
+  var defaultButton = document.getElementById("scigethub-resize-default");
 
   var activeServerName = "";
   var currentPodUid = null;
   var pollTimer = null;
+  // A response from a previous server must never replace the current controls.
+  var requestId = 0;
 
   function getCookie(name) {
     var parts = (document.cookie || "").split(";");
@@ -228,6 +234,7 @@
 
   function submitAction(payload) {
     clearPoll();
+    var request = ++requestId;
     var xsrf = getXsrfToken();
     var headers = { "Content-Type": "application/json" };
     if (xsrf) headers["X-XSRFToken"] = xsrf;
@@ -238,6 +245,7 @@
       body: JSON.stringify(payload)
     }).then(function (resp) {
       return resp.json().catch(function () { return {}; }).then(function (data) {
+        if (request !== requestId) return;
         if (resp.ok) {
           renderModel(data);
         } else {
@@ -255,6 +263,7 @@
         }
       });
     }).catch(function () {
+      if (request !== requestId) return;
       showStatus("Network error contacting JupyterHub. Checking current status…", false, false, false);
       schedulePoll(3000);
     });
@@ -319,6 +328,8 @@
       : (profName || specs || "");
 
     var st = data.resize.state;
+    // Polling must not move focus away from another part of the page.
+    var restoreFocus = optionsEl.contains(document.activeElement) || statusEl.contains(document.activeElement);
     optionsEl.textContent = "";
 
     var options = Array.isArray(data.options) ? data.options : [];
@@ -327,7 +338,11 @@
 
     if (st === "idle") {
       if (options.length <= 1) {
-        root.hidden = true;
+        if (activeServerName || root.contains(document.activeElement)) {
+          showStatus("No other resource sizes are available for this server.", false, false, false);
+        } else {
+          root.hidden = true;
+        }
         return;
       }
       showStatus("", false, false, false);
@@ -350,15 +365,15 @@
         li.appendChild(meta);
 
         if (opt.mode === "live" && currentPodUid) {
-          li.appendChild(
-            makeButton("Apply now", "btn btn-sm btn-primary", function () {
-              submitAction({
-                action: "resize",
-                profile: opt.slug,
-                pod_uid: currentPodUid
-              });
-            })
-          );
+          var apply = makeButton("Apply now", "btn btn-sm btn-primary", function () {
+            submitAction({
+              action: "resize",
+              profile: opt.slug,
+              pod_uid: currentPodUid
+            });
+          });
+          apply.setAttribute("aria-label", ["Apply now", nameSpan.textContent, specSpan.textContent].filter(Boolean).join(" — "));
+          li.appendChild(apply);
         } else {
           var reasonText = Array.isArray(opt.reasons) && opt.reasons.length
             ? "Restart needed: " + opt.reasons.join(", ")
@@ -394,9 +409,11 @@
       showStatus(data.resize.message || "The node reported an error applying the resize.", false, false, true);
       schedulePoll(15000);
     }
+    if (restoreFocus) (statusEl.hidden ? headingEl : statusEl).focus();
   }
 
   function fetchState(serverName) {
+    var request = ++requestId;
     activeServerName = serverName || "";
     var xsrf = getXsrfToken();
     var headers = { Accept: "application/json" };
@@ -407,6 +424,7 @@
       headers: headers
     }).then(function (resp) {
       return resp.json().catch(function () { return {}; }).then(function (data) {
+        if (request !== requestId) return;
         if (!resp.ok) {
           root.hidden = false;
           headingEl.textContent = activeServerName
@@ -426,20 +444,50 @@
         renderModel(data);
       });
     }).catch(function () {
+      if (request !== requestId) return;
       root.hidden = false;
       showStatus("Network error loading live resource status. Retrying…", false, false, false);
       schedulePoll(15000);
     });
   }
 
-  var namedButtons = document.querySelectorAll(".scigethub-named-resize-btn");
-  for (var i = 0; i < namedButtons.length; i++) {
-    namedButtons[i].addEventListener("click", function (ev) {
-      var targetName = ev.currentTarget.getAttribute("data-server-name") || "";
-      fetchState(targetName);
-      root.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    });
+  function selectServer(name, focus) {
+    clearPoll();
+    currentPodUid = null;
+    optionsEl.textContent = "";
+    currentEl.textContent = "";
+    caveatEl.hidden = true;
+    root.hidden = false;
+    defaultButton.hidden = !name || !defaultActive;
+    headingEl.textContent = name ? "Resources (" + name + ")" : "Resources";
+    showStatus("Loading resources…", false, false, false);
+    if (focus) headingEl.focus();
+    fetchState(name);
   }
+
+  // The named-server table follows this inline script in Home's markup.
+  document.addEventListener("DOMContentLoaded", function () {
+    defaultButton.addEventListener("click", function () { selectServer("", true); });
+    document.querySelectorAll(".scigethub-named-resize-btn").forEach(function (button) {
+      button.addEventListener("click", function () { selectServer(button.dataset.serverName, true); });
+    });
+  });
+
+  root.addEventListener("server-stopped", function (event) {
+    var name = event.detail;
+    if (!name) {
+      defaultActive = false;
+      defaultButton.hidden = true;
+    }
+    if (activeServerName !== name) return;
+    if (defaultActive) {
+      selectServer("", false);
+    } else {
+      ++requestId;
+      clearPoll();
+      root.hidden = true;
+    }
+  });
 
   if (defaultActive) {
     fetchState("");
