@@ -11,7 +11,9 @@ import contextlib
 import datetime
 import io
 import json
+import os
 import pathlib
+import shutil
 import signal
 import subprocess
 import sys
@@ -573,6 +575,284 @@ class RunsTest(unittest.TestCase):
             run_nothing_was_said({"items": [{"metadata": {"namespace": "tre-run"}, "reason": "Started"}]}),
             [("get", "events", "-A", "-o", "json")],
         )
+
+def record(text, tag="F", stream="stderr", second=0):
+    """A record of the log file of a container, as the runtime writes it."""
+    return f"2030-01-01T10:00:{second:02d}.5Z {stream} {tag} {text}\n"
+
+
+def kept_line(uid, content, restart=0, name=None, size=None):
+    """A line of READ, for one kept file."""
+    data = content.encode()
+    return f"{uid}_controller_{name or f'{restart}.log'} {len(data) if size is None else size} {base64.b64encode(data).decode()}\n"
+
+
+def controller_pod(uid, state="running", restarts=0, last=None, version="1"):
+    """A pod of the controller, with the status of its container."""
+    states = {"running": {"running": {}}, "waiting": {"waiting": {"reason": "x"}}, "terminated": {"terminated": {"containerID": "containerd://x"}},
+              "never": {"terminated": {"reason": "ContainerStatusUnknown", "exitCode": 137}}}  # fmt: skip
+    status = {"name": "controller", "restartCount": restarts, "state": states[state]} | ({"lastState": {"terminated": {"containerID": last}}} if last else {})
+    return {"metadata": {"uid": uid, "resourceVersion": version}, "status": {"containerStatuses": [status]}}
+
+
+class Node:
+    """Runs the commands for the node here. Its /var/log is a folder of the test."""
+
+    def run(self, *args):
+        done = safe.raw(subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, timeout=60))
+        return done.returncode, done.stdout
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "the commands of the node need a POSIX shell and hard links")
+class KeptLogTest(unittest.TestCase):
+    """The log of the controller, through the end of its pods: the files of the node are kept as hard links."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.logs = pathlib.Path(folder.name)
+        patched = mock.patch.object(verify_airlock_controller, "NODE_LOGS", folder.name)
+        patched.start()
+        self.addCleanup(patched.stop)
+        self.there = verify_airlock_controller.There.__new__(verify_airlock_controller.There)
+        self.there.k3s, self.there.log, self.there.kept = Node(), "", set()
+
+    def pod(self, uid):
+        return self.logs / "pods" / f"tre-airlock_airlock-controller-abc-{uid}_{uid}"
+
+    def written(self, uid, text, restart=0, container="controller"):
+        """More at the end of the log of a container."""
+        path = self.pod(uid) / container / f"{restart}.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as file:
+            file.write(text)
+        return path
+
+    def whole(self, *started):
+        self.there.controllers = mock.Mock(all=lambda: set(started))
+        return self.there.whole_log()
+
+    def test_nothing_is_there(self):
+        self.there.keep_log()
+        self.assertEqual((self.there.read_log(), self.there.kept), ("", set()))
+
+    def test_what_is_written_until_its_pod_is_gone(self):
+        """Also after it was kept, and of every restart. What is not of the controller is left alone."""
+        self.written("aaaa", record("starting", second=1))
+        self.there.keep_log()
+        # While it is being ended.
+        self.written("aaaa", record(f"the last words {MARKER}", second=2))
+        shutil.rmtree(self.pod("aaaa"))
+        self.written("bbbb", record("again", second=3))
+        self.written("bbbb", record("and again", second=4), restart=1)
+        other = self.logs / "pods" / "tre-airlock_airlock-web-abc-cccc_cccc" / "web" / "0.log"
+        other.parent.mkdir(parents=True)
+        other.write_text(record("the page"))
+        self.there.keep_log()
+        self.there.keep_log()
+        shutil.rmtree(self.pod("bbbb"))
+        started = ("aaaa", "controller", 0), ("bbbb", "controller", 0), ("bbbb", "controller", 1)
+        log = self.whole(*started)
+        # The oldest file first, so that the end is the latest.
+        self.assertTrue(log == f"starting\nthe last words {MARKER}\nagain\nand again\n")
+        self.assertTrue(isinstance(log, safe.Raw) and log is self.there.log)
+        self.assertEqual(self.there.kept, set(started))
+        without(self, safe.shown(log))
+
+    def test_a_log_that_is_missing(self):
+        """Of a pod that started and was gone between two times at which the files were kept, or of an earlier restart."""
+        self.written("aaaa", record(MARKER), restart=1)
+        self.there.keep_log()
+        kept = ("aaaa", "controller", 1)
+        for what, started in (("a pod", {kept, ("bbbb", "controller", 0)}), ("a restart", {kept, ("aaaa", "controller", 0)}), ("nothing ran", set())):
+            with self.subTest(what), self.assertRaises(safe.Failed) as caught:
+                self.whole(*started)
+            self.assertIn("there is a log of each container", str(caught.exception))
+            without(self, str(caught.exception))
+        self.whole(kept)
+
+    def test_a_credential_in_two_records(self):
+        """The runtime splits a long line, and the search must see it whole."""
+        sample = "PLAINTEXT-sample-" + "k" * 32
+        for number, form in enumerate((sample, base64.b64encode(sample.encode()).decode())):
+            content = record(f"x {form[:11]}", "P") + record(f"{form[11:]} y")
+            self.assertFalse(form in content)
+            self.written(f"aaa{number}", content)
+            self.there.keep_log()
+            with self.subTest(number), self.assertRaises(safe.Failed) as caught:
+                verify_airlock_controller.nothing_is_in("the log of the controller", self.there.read_log(), {sample})
+            without(self, str(caught.exception), (sample, form[:11], form[11:]))
+
+    def test_a_log_that_goes_on_in_another_file(self):
+        """As when the kubelet rotates it. Then what follows would not be in the kept one."""
+        path = self.written("aaaa", record(MARKER))
+        self.there.keep_log()
+        path.rename(path.with_name("0.log.20300101-100000"))
+        self.written("aaaa", record(MARKER))
+        with self.assertRaises(safe.Failed) as caught:
+            self.there.keep_log()
+        self.assertIn("status 3", str(caught.exception))
+        without(self, str(caught.exception))
+
+    def test_a_rotated_file(self):
+        """Also one that was rotated before anything was kept."""
+        path = self.written("aaaa", record(MARKER))
+        path.with_name("0.log.20300101-100000").write_text(record(MARKER))
+        self.there.keep_log()
+        with self.assertRaises(safe.Failed) as caught:
+            self.there.read_log()
+        self.assertIn("a new file", str(caught.exception))
+        without(self, str(caught.exception))
+
+
+class ControllerLogTest(unittest.TestCase):
+    """What verify_airlock_controller.py makes of the files, which controllers it expects one of, and when it keeps them."""
+
+    def joined(self, content):
+        return verify_airlock_controller.joined_lines(content if isinstance(content, bytes) else content.encode())
+
+    def test_the_parts_of_a_line(self):
+        self.assertEqual(self.joined(record("one") + record("") + record("two")), [b"one", b"", b"two"])
+        # Wherever it is split, and in however many. A record of the other stream can come between.
+        for cut in range(len(MARKER) + 1):
+            content = record(MARKER[:cut], "P") + record("other", stream="stdout") + record(MARKER[cut:cut + 3], "P") + record(MARKER[cut + 3:])
+            with self.subTest(cut=cut):
+                self.assertTrue(self.joined(content) == [b"other", MARKER.encode()])
+        self.assertEqual(self.joined(record("a", "P") + record("1", "P", "stdout") + record("b") + record("2", stream="stdout")), [b"ab", b"12"])
+        # With tags after the one that says whether the line goes on, and another time zone.
+        self.assertEqual(self.joined("2030-01-01T20:00:00+10:00 stderr P:x a\n2030-01-01T20:00:00+10:00 stderr F b\n"), [b"ab"])
+        # In the middle of a character, which is whole only when the parts are.
+        first, second = "é".encode()
+        prefix = b"2030-01-01T10:00:00Z stderr "
+        self.assertEqual(self.joined(prefix + b"P " + bytes([first]) + b"\n" + prefix + b"F " + bytes([second]) + b"\n"), ["é".encode()])
+
+    def test_a_line_that_has_no_end_yet(self):
+        """Of a controller that was killed, or is writing now. Nothing of it is dropped."""
+        self.assertEqual(self.joined(record("a", "P") + record("b", "P")), [b"ab"])
+        self.assertEqual(self.joined(record("a", "P") + record("b", "P")[:-1]), [b"ab"])
+        self.assertEqual(self.joined(record("one") + record("two")[:-2]), [b"one", b"tw"])
+        self.assertEqual(self.joined(record("a", "P") + "2030-01-01T1"), [b"2030-01-01T1", b"a"])
+        self.assertEqual(self.joined(""), [])
+
+    def test_a_record_of_no_known_form(self):
+        for content in (f"{MARKER}\n", record("one") + f"{MARKER}\n" + record("two"), '{"log": "' + MARKER + '"}\n', f"2030-01-01T10:00:00Z stderr X {MARKER}\n"):
+            with self.assertRaises(safe.Failed) as caught:
+                self.joined(content)
+            without(self, str(caught.exception))
+
+    def test_the_list_of_the_kept_files(self):
+        listing = safe.Raw(kept_line("aaaa", record(MARKER)) + kept_line("aaaa", "", restart=1) + kept_line("bbbb", record("x"), size=3))
+        logs = verify_airlock_controller.kept_logs(listing)
+        self.assertTrue(logs == {("aaaa", "controller", 0): record(MARKER).encode(), ("aaaa", "controller", 1): b"", ("bbbb", "controller", 0): record("x").encode()})
+        limit = verify_airlock_controller.LOG_MIB << 20
+        for what, line in (
+            ("rotated", kept_line("aaaa", record(MARKER), name="0.log.20300101-100000")), ("compressed", kept_line("aaaa", MARKER, name="0.log.20300101-100000.gz")),
+            ("as large as makes a new one", kept_line("aaaa", record(MARKER), size=limit)), ("not all of it", kept_line("aaaa", MARKER, size=len(MARKER) + 1)),
+            ("a warning", f"stat: {MARKER}\n"), ("no name", f"{MARKER} 3 eHl6\n"),
+        ):  # fmt: skip
+            with self.subTest(what), self.assertRaises(safe.Failed) as caught:
+                verify_airlock_controller.kept_logs(listing + line)
+            without(self, str(caught.exception))
+
+    def test_which_containers_have_run(self):
+        def restarts(*given, **more):
+            found = verify_airlock_controller.started_containers(controller_pod("aaaa", *given, **more))
+            self.assertTrue(all((uid, name) == ("aaaa", "controller") for uid, name, _ in found))
+            return sorted(restart for *_, restart in found)
+
+        self.assertEqual(restarts("running"), [0])
+        self.assertEqual(restarts("terminated"), [0])
+        self.assertEqual(restarts("running", restarts=2, last="containerd://y"), [0, 1, 2])
+        # Between two starts the count is still that of the one that ended.
+        self.assertEqual(restarts("waiting", restarts=1, last="containerd://y"), [0, 1])
+        self.assertEqual(restarts("waiting", restarts=1), [0])
+        # It never had a container: one that waits, and one whose pod was deleted while it waited.
+        self.assertEqual(restarts("waiting"), [])
+        self.assertEqual(restarts("never"), [])
+        self.assertEqual(verify_airlock_controller.started_containers({"metadata": {"uid": "aaaa"}}), set())
+
+    def test_each_controller_is_seen(self):
+        """Also one that started and was gone between two times at which the files were kept."""
+        def change(kind, *given, **more):
+            return json.dumps({"type": kind, "object": controller_pod(*given, **more)}) + "\n"
+
+        lists = [("5", [controller_pod("aaaa")]), ("9", [controller_pod("cccc", "waiting")])]
+        watched = [change("ADDED", "bbbb", "waiting", version="6") + change("MODIFIED", "bbbb", version="7"),
+                   change("DELETED", "bbbb", "terminated", version="8"),
+                   json.dumps({"type": "BOOKMARK", "object": {"metadata": {"resourceVersion": "9"}}}) + "\n"]  # fmt: skip
+        asked = []
+
+        def raw(path, *_):
+            asked.append(path)
+            if "watch=1" in path:
+                return watched.pop(0) if watched else ""
+            version, items = lists.pop(0)
+            return json.dumps({"metadata": {"resourceVersion": version}, "items": items})
+
+        with mock.patch.object(live_airlock, "raw", raw), mock.patch.object(verify_airlock_controller.time, "sleep"):
+            controllers = verify_airlock_controller.Controllers()
+            while watched and controllers.thread.is_alive():
+                controllers.thread.join(0.01)
+            self.assertEqual(controllers.all(), {("aaaa", "controller", 0), ("bbbb", "controller", 0)})
+        self.assertEqual(asked[0], verify_airlock_controller.CONTROLLERS)
+        self.assertTrue(asked[1].startswith(f"{verify_airlock_controller.CONTROLLERS}&watch=1&allowWatchBookmarks=true&resourceVersion=5&"))
+        # What the server has thrown away is an error, and no gap.
+        lists[:], watched[:] = [("5", [])], [json.dumps({"type": "ERROR", "object": {"code": 410}}) + "\n"]
+        with mock.patch.object(live_airlock, "raw", raw), self.assertRaises(safe.Failed) as caught:
+            controllers = verify_airlock_controller.Controllers()
+            controllers.thread.join(10)
+            controllers.all()
+        self.assertIn("the pods of the controller could not be followed", str(caught.exception))
+
+    def test_the_files_are_kept_before_a_controller_is_ended(self):
+        """By the test itself, by a live test, and by the operator who restores the records."""
+        done = []
+        airlock = mock.Mock(delete_controller=lambda name, at_once=False: done.append("delete"), controller_is_back=lambda: None)
+        k3s = mock.Mock()
+        k3s.apply.side_effect = lambda *_: done.append("apply")
+        k3s.kubectl.side_effect = lambda *_, **__: done.append("restart")
+        with (mock.patch.object(live_airlock, "Airlock", lambda: airlock), mock.patch.object(verify_airlock_controller, "Runs"),
+              mock.patch.object(verify_airlock_controller, "Controllers"), mock.patch.object(verify_airlock_controller.There, "keep_log", lambda _: done.append("keep"))):  # fmt: skip
+            there = verify_airlock_controller.There(k3s, [], set())
+            there.airlock.delete_controller("x")
+            self.assertEqual(done, ["keep", "delete"])
+            done.clear()
+            there.controller()
+        self.assertEqual(done, ["keep", "apply", "restart"])
+
+        class Stop(Exception):
+            pass
+
+        def ask(*args, **_):
+            done.append(args[0])
+            if args[0] == "scale":
+                raise Stop
+
+        done.clear()
+        restore = verify_airlock_controller.Restore.__new__(verify_airlock_controller.Restore)
+        restore.k3s, restore.ask, restore.before_stop = k3s, ask, lambda: done.append("keep")
+        with mock.patch.object(verify_airlock_controller, "makes_a_backup", lambda _: done.append("backup")), self.assertRaises(Stop):
+            restore.newest_dump()
+        self.assertEqual(done, ["backup", "keep", "scale"])
+
+    def test_the_kubelet_is_told_when_to_make_a_new_file(self):
+        """`cluster` passes what it is given to the server."""
+        class Stop(Exception):
+            pass
+
+        started = []
+
+        def docker(*args, **_):
+            started.extend(args)
+            raise Stop
+
+        with (mock.patch.object(verify_airlock_frame.subprocess, "run", return_value=mock.Mock(stdout="", stderr="")),
+              mock.patch.object(verify_airlock_frame, "docker", docker), mock.patch.object(verify_airlock_frame, "clean_up"),
+              self.assertRaises(Stop), verify_airlock_frame.cluster("image", "1", "--kubelet-arg=x")):  # fmt: skip
+            pass
+        self.assertEqual(started[started.index("image") + 1], "server")
+        self.assertEqual(started[-1], "--kubelet-arg=x")
+
 
 class ProbeTest(unittest.TestCase):
     """A policy is in force only when the program of the probe ended as it does when its packets are dropped."""

@@ -12,6 +12,10 @@ Two halves, at the same time:
   airlock was turned off and on again, and its records are restored from a backup of the shipped CronJob.
   No test waits for a full hour: the times on record go back by one.
 
+The log of the controller is read from the files that the node has of it, one for each container and restart,
+which are kept as hard links before a pod is ended. At the end there must be one for each container of each
+controller that the cluster had running.
+
 Names of parts as arguments run those only: ends, outages, handoffs, killed, unanswered, lost, lock, k3s.
 Needs Docker and Helm. Contract: docs/tre-airlock.md, units 4c, 5, 6 and 7.
 """
@@ -74,6 +78,45 @@ NOTED = "/dev/shm/noted"
 AFTER_LOKI = {"the log store has a log and an event from after the end of the run", "it has no log and no event of tre-run and tre-airlock", "and no line with what the run printed"}
 # Of airlock_controller_cases.py, which only the image of the hub can import.
 IN_MEMORY = ("ends", "outages", "handoffs", "killed", "unanswered", "lost", "lock")
+# The controller's pods, as the API server lists them.
+CONTROLLERS = "/api/v1/namespaces/tre-airlock/pods?labelSelector=app%3Dairlock-controller"
+# Where a node has the logs of its pods, in `pods`, and where they are kept, in `tre-kept`: one volume, as a hard link needs.
+NODE_LOGS = "/var/log"
+# The kubelet gives a log that has grown this large a new file, and what is written then would not be in a kept one.
+LOG_MIB = 100
+# Keeps each log file of the controller that there is now. A link has also what is written afterwards, and stays when the
+# kubelet removes the file with its pod. Status 3: the name of a kept file has another file now.
+KEEP = r"""
+set -eu
+mkdir -p "$1/tre-kept"
+for file in "$1"/pods/tre-airlock_airlock-controller-*/*/*; do
+    [ -e "$file" ] || continue
+    container=${file%/*}
+    pod=${container%/*}
+    kept=$1/tre-kept/${pod##*_}_${container##*/}_${file##*/}
+    if [ ! -e "$kept" ]; then
+        # Somebody else can have kept it, or the pod can be gone, since the line above.
+        ln "$file" "$kept" || [ "$kept" -ef "$file" ] || [ ! -e "$file" ]
+    elif [ ! "$kept" -ef "$file" ] && [ -e "$file" ]; then
+        exit 3
+    fi
+done
+"""
+# One line for each kept file: its name, its size and its bytes in base64.
+READ = r"""
+set -eu
+cd "$1/tre-kept"
+for file in *; do
+    [ -e "$file" ] || continue
+    size=$(stat -c %s "$file")
+    content=$(base64 "$file")
+    printf '%s %s ' "$file" "$size"
+    printf '%s' "$content" | tr -d '\n'
+    echo
+done
+"""
+# A record of the log of a container as the runtime writes it (CRI): time, stream, `P` for a part of a line or `F` for its end, and the text.
+RECORD = re.compile(rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d) (stdout|stderr) ([PF])(?::[^ ]*)? (.*)", re.S)
 
 
 # ------------------------------------------- With a stand-in for Kubernetes
@@ -274,14 +317,71 @@ def makes_a_backup(k3s):
     k3s.kubectl("-n", "tre-airlock", "wait", "--for=condition=complete", "--timeout=300s", f"job/{job}", deadline=time.monotonic() + 310)
 
 
+def joined_lines(content):
+    """The lines that a container wrote, from the bytes of its log file on the node, without what the runtime put before them.
+
+    The runtime splits a long line into records, so a credential can be in two of them. The parts of each stream
+    are joined before anything looks for one. A line that has no end yet is one as well.
+    """
+    *records, last = content.split(b"\n")
+    lines, parts = [], {}
+    for number, record in enumerate(records, 1):
+        found = RECORD.fullmatch(record)
+        if not found:
+            raise safe.Failed("a record of a log has no form that is known", number, len(record))
+        stream, tag, text = found.groups()
+        parts.setdefault(stream, []).append(text)
+        if tag == b"F":
+            lines.append(b"".join(parts.pop(stream)))
+    # What is being written now, which can end before its text begins.
+    if found := RECORD.fullmatch(last):
+        parts.setdefault(found[1], []).append(found[3])
+    elif last:
+        lines.append(last)
+    return lines + [b"".join(each) for each in parts.values()]
+
+
+def kept_logs(listing):
+    """{(UID of the pod, container, restart): the bytes of its log} from what READ wrote."""
+    logs = {}
+    for number, line in enumerate(listing.splitlines(), 1):
+        found = re.fullmatch(r"([0-9a-f-]+)_([a-z0-9-]+)_([^ _]+) (\d+) ([A-Za-z0-9+/]*={0,2})", line)
+        if not found:
+            raise safe.Failed("the list of the kept logs has a line of another form", number, len(line))
+        uid, container, file, size, content = found.groups()
+        restart = re.fullmatch(r"(\d+)\.log", file)
+        if not restart or int(size) >= LOG_MIB << 20:
+            raise safe.Failed("the kubelet gave a log of the controller a new file, or was about to", int(size))
+        data = base64.b64decode(content, validate=True)
+        # It can have grown since.
+        if len(data) < int(size):
+            raise safe.Failed("a kept log was not read as a whole", len(data), int(size))
+        logs[uid, container, int(restart[1])] = data
+    return logs
+
+
+def started_containers(pod):
+    """{(UID of the pod, name, restart)} of each container that has run, by what the status of this pod says."""
+    status, found = pod.get("status") or {}, set()
+    for each in (*status.get("initContainerStatuses", ()), *status.get("containerStatuses", ())):
+        state, last = each.get("state") or {}, (each.get("lastState") or {}).get("terminated") or {}
+        # Without an ID there never was a container, as for one that still waited when its pod was deleted.
+        newest = each.get("restartCount", 0)
+        if not ("running" in state or (state.get("terminated") or {}).get("containerID") or "waiting" in state and last.get("containerID")):
+            newest -= 1
+        # Each restart follows one that ran.
+        found |= {(pod["metadata"]["uid"], each["name"], restart) for restart in range(newest + 1)}
+    return found
+
+
 class Restore:
     """docs/tre-airlock.md, "Restore", as an operator does it, in the three parts in which live test 18 asks for it."""
 
     AIRLOCK = "-n", "tre-airlock"
     SERVERS = "deployment/airlock-controller", "deployment/airlock-web"
 
-    def __init__(self, k3s, manifests, after_step_1=lambda: None):
-        self.k3s, self.after_step_1 = k3s, after_step_1
+    def __init__(self, k3s, manifests, after_step_1=lambda: None, before_stop=lambda: None):
+        self.k3s, self.after_step_1, self.before_stop = k3s, after_step_1, before_stop
         [self.image] = {m["spec"]["template"]["spec"]["containers"][0]["image"] for m in manifests if (m["kind"], m["metadata"]["name"]) == ("StatefulSet", "airlock-postgres")}
 
     def ask(self, *args, seconds=60, **more):
@@ -299,6 +399,7 @@ class Restore:
     def newest_dump(self):
         """Steps 1 to 5, after a new backup."""
         makes_a_backup(self.k3s)
+        self.before_stop()
         self.ask("scale", "--replicas=0", *self.SERVERS)
         self.ask("patch", "cronjob", "airlock-backup", "-p", '{"spec": {"suspend": true}}')
         self.is_gone("airlock-controller")
@@ -443,53 +544,27 @@ def watch_step_1(airlock):
         airlock.backup_stopped, airlock.backup_notes, airlock.records_cluster = orig_stopped, orig_notes, orig_cluster
 
 
-class Runs:
-    """{execution: all observed passwords of its run}, of every Job that there is in tre-run from now on, however short it is there.
+class Followed:
+    """Every change of a list of the cluster from now on, read in a thread of its own, however short an object of it is there."""
 
-    The controller gives them to the Job and keeps them nowhere, so they are read while it is there, in a thread of its own.
-    Every observed pair per execution is kept; a changed Job UID or password pair is refused when `all()` returns.
-    """
-
-    def __init__(self, airlock):
-        self.airlock = airlock
-        self.lock, self.found, self.uids, self.pairs, self.noted, self.changed = threading.Lock(), {}, {}, {}, set(), set()
-        self.problem, self.is_over = None, threading.Event()
-        self.version, _ = airlock.jobs_listed()
+    def __init__(self, path, listed, objects):
+        """`listed` gives the version of a fresh list of what is at `path`, whose objects `saw` gets."""
+        self.path, self.listed, self.objects = path, listed, objects
+        self.lock, self.problem, self.is_over = threading.Lock(), None, threading.Event()
+        self.version = listed()
         self.thread = threading.Thread(target=self.follow, daemon=True)
         self.thread.start()
 
     def look(self, seconds):
         """All changes since the last one that arrived. The server keeps them for a time, and says so when it does not have them all."""
-        path = f"{live_airlock.JOBS}?watch=1&allowWatchBookmarks=true&resourceVersion={self.version}&timeoutSeconds={seconds}"
+        path = f"{self.path}{'&' if '?' in self.path else '?'}watch=1&allowWatchBookmarks=true&resourceVersion={self.version}&timeoutSeconds={seconds}"
         for line in live_airlock.raw(path, seconds + 30).splitlines():
             change = json.loads(line)
             if change["type"] not in ("ADDED", "MODIFIED", "DELETED", "BOOKMARK"):
-                raise safe.Failed("the API server does not have all changes of the Jobs any more")
+                raise safe.Failed(f"the API server does not have all changes of the {self.objects} any more")
             if change["type"] != "BOOKMARK":
-                metadata = change["object"]["metadata"]
-                uid = metadata.get("uid")
-                inner = change["object"]["spec"]["template"]["metadata"]
-                execution = inner["labels"][live_airlock.EXECUTION]
-                pair = tuple(inner["annotations"].get(f"tre-airlock/{whose}-password") for whose in ("reader", "writer"))
-                with self.lock:
-                    self.found.setdefault(execution, set()).update(pair)
-                    self.pairs.setdefault(execution, set()).add(pair)
-                    if execution in self.noted or not isinstance(uid, str) or not uid:
-                        self.changed.add(execution)
-                    elif execution in self.uids and self.uids[execution] != uid:
-                        self.changed.add(execution)
-                    else:
-                        self.uids[execution] = uid
-                    if len(self.pairs[execution]) > 1:
-                        self.changed.add(execution)
+                self.saw(change["object"])
             self.version = change["object"]["metadata"]["resourceVersion"]
-
-    def note(self, execution, passwords):
-        """Record the passwords of a run that never got a Job, refusing if a Job already had it."""
-        with self.lock:
-            expect("and its passwords are known without a Job", execution not in self.found and len(passwords) == 2, len(passwords))
-            self.found[execution] = set(passwords)
-            self.noted.add(execution)
 
     def follow(self):
         while not self.is_over.is_set():
@@ -502,13 +577,13 @@ class Runs:
                 self.problem = error
                 return
 
-    def all(self):
-        """Once, after the last run. Ensures the watch has reached a fresh list of the Jobs."""
+    def to_the_end(self):
+        """Once. Ends the thread, and reads on until the watch has reached a fresh list."""
         self.is_over.set()
         self.thread.join(60)
         if self.problem or self.thread.is_alive():
-            raise safe.Failed("the Jobs could not be followed", self.problem)
-        goal = int(self.airlock.jobs_listed()[0])
+            raise safe.Failed(f"the {self.objects} could not be followed", self.problem)
+        goal = int(self.listed())
         deadline, empties = time.monotonic() + 60, 0
         while True:
             before = self.version
@@ -518,22 +593,88 @@ class Runs:
             if self.version == before:
                 empties += 1
                 if empties >= 5 or time.monotonic() >= deadline:
-                    raise safe.Failed("the watch did not reach the end of the Jobs", int(self.version), goal)
+                    raise safe.Failed(f"the watch did not reach the end of the {self.objects}", int(self.version), goal)
                 time.sleep(1)
             else:
                 empties = 0
+
+
+class Runs(Followed):
+    """{execution: all observed passwords of its run}, of every Job that there is in tre-run from now on, however short it is there.
+
+    The controller gives them to the Job and keeps them nowhere, so they are read while it is there, in a thread of its own.
+    Every observed pair per execution is kept; a changed Job UID or password pair is refused when `all()` returns.
+    """
+
+    def __init__(self, airlock):
+        self.airlock = airlock
+        self.found, self.uids, self.pairs, self.noted, self.changed = {}, {}, {}, set(), set()
+        super().__init__(live_airlock.JOBS, lambda: airlock.jobs_listed()[0], "Jobs")
+
+    def saw(self, job):
+        uid = job["metadata"].get("uid")
+        inner = job["spec"]["template"]["metadata"]
+        execution = inner["labels"][live_airlock.EXECUTION]
+        pair = tuple(inner["annotations"].get(f"tre-airlock/{whose}-password") for whose in ("reader", "writer"))
+        with self.lock:
+            self.found.setdefault(execution, set()).update(pair)
+            self.pairs.setdefault(execution, set()).add(pair)
+            if execution in self.noted or not isinstance(uid, str) or not uid:
+                self.changed.add(execution)
+            elif execution in self.uids and self.uids[execution] != uid:
+                self.changed.add(execution)
+            else:
+                self.uids[execution] = uid
+            if len(self.pairs[execution]) > 1:
+                self.changed.add(execution)
+
+    def note(self, execution, passwords):
+        """Record the passwords of a run that never got a Job, refusing if a Job already had it."""
+        with self.lock:
+            expect("and its passwords are known without a Job", execution not in self.found and len(passwords) == 2, len(passwords))
+            self.found[execution] = set(passwords)
+            self.noted.add(execution)
+
+    def all(self):
+        """Once, after the last run. Ensures the watch has reached a fresh list of the Jobs."""
+        self.to_the_end()
         if self.changed:
             raise safe.Failed("a Job changed its UID or passwords while it was followed", len(self.changed))
         return self.found
 
 
+class Controllers(Followed):
+    """{(UID of its pod, name, restart)} of every container of a controller that has run, by what the cluster reports."""
+
+    def __init__(self):
+        self.started = set()
+        super().__init__(CONTROLLERS, self.listed_now, "pods of the controller")
+
+    def listed_now(self):
+        found = json.loads(live_airlock.raw(CONTROLLERS))
+        for pod in found["items"]:
+            self.saw(pod)
+        return found["metadata"]["resourceVersion"]
+
+    def saw(self, pod):
+        with self.lock:
+            self.started |= started_containers(pod)
+
+    def all(self):
+        """Once."""
+        self.to_the_end()
+        return self.started
+
+
 class There:
-    """The cluster, and the controller's log for as long as this looks. `logins` are the original passwords of the databases and the sessions."""
+    """The cluster, and what its controllers write. `logins` are the original passwords of the databases and the sessions."""
 
     def __init__(self, k3s, manifests, logins):
         self.k3s, self.manifests, self.logins, self.live_secrets = k3s, manifests, set(logins), set()
         self.airlock = live_airlock.Airlock()
         self.log, self.page_log, self.runs = "", "", Runs(self.airlock)
+        # What `read_log` found a log of, and what there has to be one of.
+        self.kept, self.controllers = set(), Controllers()
         # Also of those that a live test deletes.
         delete = self.airlock.delete_controller
         self.airlock.delete_controller = lambda name, at_once=False: (self.keep_log(), delete(name, at_once))
@@ -546,9 +687,32 @@ class There:
         self.airlock.controller_is_back()
 
     def keep_log(self):
-        """While there is a controller. There is none while the airlock is off and during a restore."""
-        if self.airlock.controllers():
-            self.log += self.k3s.kubectl("-n", "tre-airlock", "logs", "deployment/airlock-controller", "--tail=-1")
+        """Keep the log files that the node has of controllers now. To be done before one is ended."""
+        status, said = self.k3s.run("sh", "-c", KEEP, "sh", NODE_LOGS)
+        if status:
+            raise safe.Failed(f"the logs of the controller could not be kept: status {status}", said)
+
+    def read_log(self):
+        """What is in the kept files, as the controllers wrote it. `keep_log` first."""
+        status, listing = self.k3s.run("sh", "-c", READ, "sh", NODE_LOGS)
+        if status:
+            raise safe.Failed(f"the kept logs could not be read: status {status}", listing)
+        logs = kept_logs(listing)
+        self.kept = set(logs)
+        # Each file begins with the time of its first record, so the oldest comes first.
+        lines = [line for content in sorted(logs.values()) for line in joined_lines(content)]
+        self.log = safe.Raw(b"".join(line + b"\n" for line in lines).decode(errors="replace"))
+        return self.log
+
+    def whole_log(self):
+        """Once, at the end: what every controller has written. An error when the log of one that ran is missing."""
+        # First, so that each container that it names was there before the files are kept and read.
+        started = self.controllers.all()
+        self.keep_log()
+        self.read_log()
+        missing = started - self.kept
+        expect("there is a log of each container of each controller that ran", started and not missing, (len(missing), len(started)))
+        return self.log
 
     def keep_page_log(self):
         self.page_log += "\n".join(self.airlock.page_log(pod) for pod in self.airlock.page_pods())
@@ -771,11 +935,12 @@ def stopped_in_the_middle(there):
     there.ends_with("a run whose template changed after the reservation", export, "system", "nothing was collected, and the pod is not there")
     expect("it had no claim, and there is no Job", there.airlock.rows_left(state["execution"]) == (0, 0) and not there.airlock.in_tre_run())
     there.keep_log()
+    log = there.read_log()
     refused = f"the request for the Job got no good answer: execution={state['execution']} answer=422 Invalid"
     # No Job ever had these, so nobody who follows the Jobs knows them.
     noted = dict((line[0], set(line[1:])) for line in map(str.split, there.k3s.kubectl("-n", "tre-airlock", "exec", "deployment/airlock-controller", "--", "cat", NOTED).splitlines()))
     there.runs.note(state["execution"], noted.get(state["execution"], ()))
-    expect("the API server refused the request", any(line.endswith(refused) for line in there.log.splitlines()), [safe.log_lines(line) for line in there.log.splitlines() if "answer=" in line])
+    expect("the API server refused the request", any(line.endswith(refused) for line in log.splitlines()), [safe.log_lines(line) for line in log.splitlines() if "answer=" in line])
     expect("and after it the old form is refused, and the new one is admitted", (admits(SECONDS), admits(SECONDS + 1)) == ("refused", True))
     there.controller(scripts, template)
 
@@ -844,7 +1009,7 @@ def the_live_tests(there, session_image):
     others = {m["kind"]: None for m in there.manifests}
     expect("there is something to turn off", {"Role", "Deployment", "PodTemplate"} <= others.keys())
     with watch_step_1(there.airlock) as after_step_1, without_waiting(there.airlock):
-        draining, off, restore = rendered(session_image, drain=True), rendered(session_image, enabled=False), Restore(there.k3s, there.manifests, after_step_1)
+        draining, off, restore = rendered(session_image, drain=True), rendered(session_image, enabled=False), Restore(there.k3s, there.manifests, after_step_1, there.keep_log)
         kept = {(m["kind"], m["metadata"].get("namespace"), m["metadata"]["name"]) for m in off}
         syncs, running = [
             lambda: start(there.k3s, draining),
@@ -952,10 +1117,13 @@ def nothing_is_told(there):
     expect("there are events of the runs", any((item.get("metadata") or {}).get("namespace") == "tre-run" for item in items))
     expect("and the page has a log", there.page_log.count("request answered: ") > 50)
     runs = there.runs.all()
+    controller_log = there.whole_log()
+    pods = {uid for uid, *_ in there.controllers.started}
+    expect("the controller was replaced, and each of its pods was seen", len(pods) > 3, len(pods))
     # Original database and session logins stay apart from what the live suite added.
-    passwords = to_look_for(there.log, runs, there.logins) | there.live_secrets
+    passwords = to_look_for(controller_log, runs, there.logins) | there.live_secrets
     for what, text, check_sql in (
-        ("the log of the controller", there.log, True), ("the log of the page", there.page_log, True),
+        ("the log of the controller", controller_log, True), ("the log of the page", there.page_log, True),
         ("an event", events, False), ("the log of the node", log, False),
     ):
         nothing_is_in(what, text, passwords, sql_statement=check_sql)
@@ -976,7 +1144,7 @@ def in_k3s(number, archive, name):
     def done(what):
         safe.write(f"ok   {what} ({time.monotonic() - began:.0f} s)")
 
-    with cluster(image, cilium) as k3s, tempfile.TemporaryDirectory() as folder:
+    with cluster(image, cilium, f"--kubelet-arg=container-log-max-size={LOG_MIB}Mi") as k3s, tempfile.TemporaryDirectory() as folder:
         shim = pathlib.Path(folder, "kubectl")
         shim.write_text(f'#!/bin/sh\nexec docker exec -i {k3s.name} kubectl "$@"\n')
         shim.chmod(0o755)
@@ -1008,8 +1176,9 @@ def in_k3s(number, archive, name):
             done("the live tests")
             nothing_is_told(there)
         except Exception:
-            with contextlib.suppress(Exception):
-                there.keep_log()
+            for step in there.keep_log, there.read_log:
+                with contextlib.suppress(Exception):
+                    step()
             safe.write("the controller:", *(f"  {line}" for line in safe.log_lines(there.log)))
             raise
     safe.write(f"OK: {image.partition('@')[0]} with Cilium {cilium}: runs start and end as the contract says, and {passed} checks of the live tests pass.")
